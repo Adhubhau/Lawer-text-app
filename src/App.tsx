@@ -5,6 +5,7 @@ import {
 } from './components/auth/ProtectedRoute';
 import { ErrorBoundary } from './components/ui/ErrorBoundary';
 import { AuthProvider, useAuth } from './context/AuthContext';
+import { GoogleDriveProvider } from './context/GoogleDriveContext';
 import { ForgotPasswordScreen } from './screens/ForgotPasswordScreen';
 import { LoginScreen } from './screens/LoginScreen';
 import { ProjectWorkspaceScreen } from './screens/ProjectWorkspaceScreen';
@@ -107,7 +108,9 @@ export default function App() {
   return (
     <ErrorBoundary>
       <AuthProvider>
-        <AppRouter />
+        <GoogleDriveProvider>
+          <AppRouter />
+        </GoogleDriveProvider>
       </AuthProvider>
     </ErrorBoundary>
   );

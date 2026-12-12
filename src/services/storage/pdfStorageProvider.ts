@@ -25,6 +25,13 @@ export interface PdfStorageProvider {
     docId: string,
     file: File
   ): Promise<StoredPdfResult>;
+  savePdfBlob(
+    userId: string,
+    projectId: string,
+    docId: string,
+    filename: string,
+    blob: Blob
+  ): Promise<StoredPdfResult>;
   loadPdfBlob(userId: string, storagePath: string): Promise<Blob | null>;
   deletePdf(userId: string, storagePath: string): Promise<void>;
   getQuotaInfo(userId: string): Promise<LocalStorageQuotaInfo>;

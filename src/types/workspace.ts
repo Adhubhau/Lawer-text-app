@@ -51,6 +51,14 @@ export interface DocumentPage {
   paragraphs: DocumentParagraph[];
 }
 
+export type DocumentCloudSyncStatus =
+  | 'local_only'
+  | 'uploading'
+  | 'cloud_saved'
+  | 'downloading'
+  | 'needs_drive_auth'
+  | 'error';
+
 export interface LegalDocument {
   id: string;
   ownerId?: string;
@@ -59,6 +67,20 @@ export interface LegalDocument {
   storagePath?: string;
   downloadUrl?: string;
   uploadedAt?: string;
+  lastModifiedAt?: string;
+  /** Original uploaded PDF file ID in the user's Google Drive (never overwritten on edit) */
+  driveFileId?: string;
+  /** Google Drive folder ID ("Lawyer Text") storing the user's PDFs */
+  driveFolderId?: string;
+  fileSize?: number;
+  mimeType?: string;
+  /** Latest edited PDF version uploaded separately to Google Drive */
+  editedDriveFileId?: string;
+  editedFilename?: string;
+  editedVersionCount?: number;
+  editedUpdatedAt?: string;
+  /** Transient client-side sync status indicator (not stored in Firestore) */
+  cloudSyncStatus?: DocumentCloudSyncStatus;
   totalPages: number;
   currentPage: number;
   pages: DocumentPage[];

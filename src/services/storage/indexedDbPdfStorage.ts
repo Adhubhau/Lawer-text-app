@@ -164,6 +164,60 @@ export class IndexedDbPdfStorageProvider implements PdfStorageProvider {
     };
   }
 
+  async savePdfBlob(
+    userId: string,
+    projectId: string,
+    docId: string,
+    filename: string,
+    blob: Blob
+  ): Promise<StoredPdfResult> {
+    if (!userId) {
+      throw new Error('Sign in to cache PDF documents in your private local library.');
+    }
+    if (blob.size <= 0 || blob.size > MAX_LOCAL_PDF_BYTES) {
+      throw new Error('PDF file must be between 1 byte and 50 MB.');
+    }
+
+    const safeName = sanitizePdfFilename(filename);
+    const storagePath = buildLocalPdfStoragePath(userId, projectId, docId, safeName);
+    const savedAt = new Date().toISOString();
+
+    const record: IndexedDbPdfRecord = {
+      storagePath,
+      ownerId: userId,
+      projectId,
+      docId,
+      filename: safeName,
+      mimeType: 'application/pdf',
+      sizeBytes: blob.size,
+      blob: new Blob([await blob.arrayBuffer()], { type: 'application/pdf' }),
+      savedAt,
+    };
+
+    const db = await openVaultDb();
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(STORE_NAME, 'readwrite');
+        tx.objectStore(STORE_NAME).put(record);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error ?? new Error('Failed to cache PDF in IndexedDB.'));
+        tx.onabort = () => reject(tx.error ?? new Error('Local PDF cache transaction aborted.'));
+      });
+    } catch (error) {
+      throw new Error(formatIndexedDbError(error));
+    } finally {
+      db.close();
+    }
+
+    return {
+      storagePath,
+      filename: safeName,
+      sizeBytes: blob.size,
+      ownerId: userId,
+      savedAt,
+    };
+  }
+
   async loadPdfBlob(userId: string, storagePath: string): Promise<Blob | null> {
     if (!userId || !storagePath || !isLocalIndexedDbPath(storagePath)) {
       return null;

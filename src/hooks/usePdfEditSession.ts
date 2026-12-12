@@ -84,7 +84,10 @@ export interface UsePdfEditSessionResult {
   editError: string | null;
   editNotice: string | null;
   clearEditFeedback: () => void;
-  saveChanges: (originalPdfBlob: Blob, filename: string) => Promise<void>;
+  saveChanges: (
+    originalPdfBlob: Blob,
+    filename: string
+  ) => Promise<{ blob: Blob; bytes: Uint8Array; filename: string; appliedEditCount: number } | null>;
   downloadEditedPdf: (originalPdfBlob: Blob, filename: string) => Promise<void>;
 }
 
@@ -386,10 +389,13 @@ export function usePdfEditSession(
   );
 
   const saveChanges = useCallback(
-    async (originalPdfBlob: Blob, filename: string) => {
+    async (
+      originalPdfBlob: Blob,
+      filename: string
+    ): Promise<{ blob: Blob; bytes: Uint8Array; filename: string; appliedEditCount: number } | null> => {
       if (!userId || !docId) {
         setEditError('Sign in to save your PDF edits.');
-        return;
+        return null;
       }
       setSavingChanges(true);
       setEditError(null);
@@ -430,10 +436,17 @@ export function usePdfEditSession(
             result.appliedEditCount === 1 ? 'edit' : 'edits'
           }). Original PDF remains unchanged.`
         );
+        return {
+          blob: result.blob,
+          bytes: result.bytes,
+          filename: result.filename,
+          appliedEditCount: result.appliedEditCount,
+        };
       } catch (err) {
         setEditError(
           err instanceof Error ? err.message : 'Unable to save edited PDF changes.'
         );
+        return null;
       } finally {
         setSavingChanges(false);
         window.setTimeout(() => setExportProgress(null), 1200);

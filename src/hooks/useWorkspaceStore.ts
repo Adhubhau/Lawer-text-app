@@ -311,6 +311,58 @@ export function useWorkspaceStore(userId: string | null) {
     [commitChange]
   );
 
+  const updateDocumentCloudMetadata = useCallback(
+    (
+      docId: string,
+      patch: Partial<
+        Pick<
+          LegalDocument,
+          | 'driveFileId'
+          | 'driveFolderId'
+          | 'fileSize'
+          | 'mimeType'
+          | 'uploadedAt'
+          | 'lastModifiedAt'
+          | 'editedDriveFileId'
+          | 'editedFilename'
+          | 'editedVersionCount'
+          | 'editedUpdatedAt'
+          | 'cloudSyncStatus'
+          | 'storagePath'
+          | 'totalPages'
+          | 'pages'
+        >
+      >
+    ) => {
+      commitChange(
+        (m) => {
+          const patchDoc = (d: LegalDocument): LegalDocument => {
+            if (d.id !== docId) return d;
+            // Never overwrite an already-stored original driveFileId
+            const preservedDriveFileId = d.driveFileId || patch.driveFileId;
+            const nextTotal = patch.totalPages ? Math.max(1, patch.totalPages) : d.totalPages;
+            return {
+              ...d,
+              ...patch,
+              driveFileId: preservedDriveFileId,
+              totalPages: nextTotal,
+              currentPage: Math.min(Math.max(1, d.currentPage), nextTotal),
+              pages: patch.pages && patch.pages.length > 0 ? patch.pages : d.pages,
+              lastModifiedAt: patch.lastModifiedAt ?? new Date().toISOString(),
+            };
+          };
+          return {
+            ...m,
+            documents: m.documents.map(patchDoc),
+            closedDocuments: (m.closedDocuments ?? []).map(patchDoc),
+          };
+        },
+        false
+      );
+    },
+    [commitChange]
+  );
+
   const syncDocumentPages = useCallback(
     (docId: string, totalPages: number) => {
       const safeTotal = Math.max(1, Math.min(5000, Math.round(totalPages)));
@@ -852,6 +904,7 @@ export function useWorkspaceStore(userId: string | null) {
     addDocument,
     renameDocument,
     attachLocalPdfToDocument,
+    updateDocumentCloudMetadata,
     syncDocumentPages,
     closeDocumentTab,
     reopenDocument,

@@ -1,5 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { useGoogleDrive } from '../../context/GoogleDriveContext';
 import { UseFirebaseStatusState } from '../../hooks/useFirebaseStatus';
+import { DriveTransferProgress } from '../../services/drive';
 import { extractPdfDocumentSummary } from '../../services/pdf/pdfjsRuntime';
 import {
   formatBytes,
@@ -85,24 +87,34 @@ export const WorkspaceDialogs: React.FC<WorkspaceDialogsProps> = ({
   onUpdateSettings,
   onResetWorkspace,
 }) => {
+  const googleDrive = useGoogleDrive();
   const [docFilename, setDocFilename] = useState('');
   const [docCaseTitle, setDocCaseTitle] = useState('');
   const [docCitation, setDocCitation] = useState('');
   const [docCourt, setDocCourt] = useState('');
   const [docBodyText, setDocBodyText] = useState('');
   const [stagedDocId, setStagedDocId] = useState<string | null>(null);
+  const [stagedFile, setStagedFile] = useState<File | null>(null);
   const [uploadedStoragePath, setUploadedStoragePath] = useState<string | undefined>(undefined);
+  const [stagedDriveFileId, setStagedDriveFileId] = useState<string | undefined>(undefined);
+  const [stagedDriveFolderId, setStagedDriveFolderId] = useState<string | undefined>(undefined);
+  const [stagedFileSize, setStagedFileSize] = useState<number | undefined>(undefined);
+  const [stagedUploadedAt, setStagedUploadedAt] = useState<string | undefined>(undefined);
   const [stagedTotalPages, setStagedTotalPages] = useState<number>(1);
   const [stagedPages, setStagedPages] = useState<DocumentPage[] | null>(null);
   const [uploadNotice, setUploadNotice] = useState<string | null>(null);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [uploadingPdf, setUploadingPdf] = useState(false);
+  const [driveUploading, setDriveUploading] = useState(false);
+  const [driveUploadProgress, setDriveUploadProgress] = useState<DriveTransferProgress | null>(null);
+  const [driveUploadError, setDriveUploadError] = useState<string | null>(null);
   const [quotaInfo, setQuotaInfo] = useState<LocalStorageQuotaInfo | null>(null);
 
   const [renameDraft, setRenameDraft] = useState('');
   const [deletingDoc, setDeletingDoc] = useState(false);
   const [deleteDocError, setDeleteDocError] = useState<string | null>(null);
   const [confirmPermanentDelete, setConfirmPermanentDelete] = useState(false);
+  const [alsoDeleteFromDrive, setAlsoDeleteFromDrive] = useState(false);
 
   const [shareRole, setShareRole] = useState<'editor' | 'annotator' | 'viewer'>('annotator');
   const [copiedShare, setCopiedShare] = useState(false);
@@ -121,6 +133,7 @@ export const WorkspaceDialogs: React.FC<WorkspaceDialogsProps> = ({
       setRenameDraft(pendingRemoveDoc.filename);
       setDeleteDocError(null);
       setConfirmPermanentDelete(false);
+      setAlsoDeleteFromDrive(false);
     }
   }, [pendingRemoveDoc]);
 
@@ -149,11 +162,18 @@ export const WorkspaceDialogs: React.FC<WorkspaceDialogsProps> = ({
       pdfStorageProvider.deletePdf(uid, uploadedStoragePath).catch(() => {});
     }
     setStagedDocId(null);
+    setStagedFile(null);
     setUploadedStoragePath(undefined);
+    setStagedDriveFileId(undefined);
+    setStagedDriveFolderId(undefined);
+    setStagedFileSize(undefined);
+    setStagedUploadedAt(undefined);
     setStagedTotalPages(1);
     setStagedPages(null);
     setUploadNotice(null);
     setUploadError(null);
+    setDriveUploadProgress(null);
+    setDriveUploadError(null);
     onClose();
   };
 
@@ -173,6 +193,46 @@ export const WorkspaceDialogs: React.FC<WorkspaceDialogsProps> = ({
     URL.revokeObjectURL(url);
   };
 
+  const uploadStagedPdfToDrive = async (file: File, filename: string, docId: string) => {
+    if (!googleDrive.isConfigured) {
+      return;
+    }
+    setDriveUploading(true);
+    setDriveUploadError(null);
+    setDriveUploadProgress({
+      percent: 2,
+      loadedBytes: 0,
+      totalBytes: file.size,
+      stage: 'Authorizing Google Drive...',
+    });
+    try {
+      const uploaded = await googleDrive.uploadPdfToDrive(file, filename, {
+        interactive: true,
+        description: `Lawyer Text PDF (${matter.title})`,
+        appProperties: {
+          lawyerTextDocId: docId,
+          lawyerTextProjectId: matter.id,
+          lawyerTextKind: 'original',
+        },
+        onProgress: (progress) => setDriveUploadProgress(progress),
+      });
+      setStagedDriveFileId(uploaded.id);
+      setStagedDriveFolderId(uploaded.folderId);
+      setStagedFileSize(uploaded.size || file.size);
+      setStagedUploadedAt(uploaded.modifiedTime || new Date().toISOString());
+      setDriveUploadError(null);
+    } catch (err) {
+      setStagedDriveFileId(undefined);
+      setDriveUploadError(
+        err instanceof Error
+          ? err.message
+          : 'Google Drive upload did not complete. Your PDF is saved locally and you can retry Drive upload.'
+      );
+    } finally {
+      setDriveUploading(false);
+    }
+  };
+
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
@@ -181,6 +241,12 @@ export const WorkspaceDialogs: React.FC<WorkspaceDialogsProps> = ({
     const uid = firebaseStatus.user?.uid;
     setUploadNotice(null);
     setUploadError(null);
+    setDriveUploadError(null);
+    setDriveUploadProgress(null);
+    setStagedDriveFileId(undefined);
+    setStagedDriveFolderId(undefined);
+    setStagedFileSize(undefined);
+    setStagedUploadedAt(undefined);
 
     // Replace any previously staged local PDF if user picks another file
     if (uid && uploadedStoragePath) {
@@ -189,6 +255,7 @@ export const WorkspaceDialogs: React.FC<WorkspaceDialogsProps> = ({
     }
     setStagedTotalPages(1);
     setStagedPages(null);
+    setStagedFile(null);
 
     setDocFilename(file.name);
     if (!docCaseTitle.trim()) {
@@ -197,7 +264,7 @@ export const WorkspaceDialogs: React.FC<WorkspaceDialogsProps> = ({
 
     if (file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf')) {
       if (!uid) {
-        setUploadError('Sign in to store PDF documents in your private local library.');
+        setUploadError('Sign in to store PDF documents in your private library.');
         return;
       }
       setUploadingPdf(true);
@@ -215,19 +282,29 @@ export const WorkspaceDialogs: React.FC<WorkspaceDialogsProps> = ({
         });
 
         const stored = await pdfStorageProvider.savePdf(uid, matter.id, nextDocId, file);
+        setStagedFile(file);
         setDocFilename(stored.filename);
         setUploadedStoragePath(stored.storagePath);
+        setStagedFileSize(stored.sizeBytes);
+        setStagedUploadedAt(stored.savedAt);
         setStagedTotalPages(summary.totalPages);
         setStagedPages(summary.pages);
         setUploadNotice(
-          `Saved locally in this browser (${stored.filename} · ${summary.totalPages} ${
+          `Cached locally (${stored.filename} · ${summary.totalPages} ${
             summary.totalPages === 1 ? 'page' : 'pages'
           } · ${formatBytes(stored.sizeBytes)}).`
         );
         const updatedQuota = await pdfStorageProvider.getQuotaInfo(uid);
         setQuotaInfo(updatedQuota);
+        setUploadingPdf(false);
+
+        // Immediately upload actual PDF binary to user's Google Drive when configured
+        if (googleDrive.isConfigured) {
+          await uploadStagedPdfToDrive(file, stored.filename, nextDocId);
+        }
       } catch (err) {
         setStagedDocId(null);
+        setStagedFile(null);
         setStagedTotalPages(1);
         setStagedPages(null);
         setUploadError(
@@ -235,7 +312,6 @@ export const WorkspaceDialogs: React.FC<WorkspaceDialogsProps> = ({
             ? err.message
             : 'Unable to validate or save PDF locally in this browser.'
         );
-      } finally {
         setUploadingPdf(false);
       }
       return;
@@ -324,7 +400,13 @@ export const WorkspaceDialogs: React.FC<WorkspaceDialogsProps> = ({
       filename: ensuredFilename,
       icon: 'picture_as_pdf',
       storagePath: uploadedStoragePath,
-      uploadedAt: new Date().toISOString(),
+      driveFileId: stagedDriveFileId,
+      driveFolderId: stagedDriveFolderId,
+      fileSize: stagedFileSize,
+      mimeType: uploadedStoragePath || stagedDriveFileId ? 'application/pdf' : undefined,
+      uploadedAt: stagedUploadedAt ?? new Date().toISOString(),
+      lastModifiedAt: new Date().toISOString(),
+      cloudSyncStatus: stagedDriveFileId ? 'cloud_saved' : 'local_only',
       totalPages,
       currentPage: 1,
       strokes: [],
@@ -338,11 +420,18 @@ export const WorkspaceDialogs: React.FC<WorkspaceDialogsProps> = ({
     setDocCourt('');
     setDocBodyText('');
     setStagedDocId(null);
+    setStagedFile(null);
     setUploadedStoragePath(undefined);
+    setStagedDriveFileId(undefined);
+    setStagedDriveFolderId(undefined);
+    setStagedFileSize(undefined);
+    setStagedUploadedAt(undefined);
     setStagedTotalPages(1);
     setStagedPages(null);
     setUploadNotice(null);
     setUploadError(null);
+    setDriveUploadProgress(null);
+    setDriveUploadError(null);
     onClose();
   };
 
@@ -394,12 +483,13 @@ export const WorkspaceDialogs: React.FC<WorkspaceDialogsProps> = ({
               <div className="flex flex-col gap-2.5 bg-surface-container-low border border-outline-variant rounded p-3">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div className="text-body-sm text-on-surface-variant flex-1 min-w-[220px]">
-                    Upload a private <span className="font-mono">.pdf</span> stored locally in this
-                    browser (IndexedDB), or import a <span className="font-mono">.txt</span>/
+                    Upload a private <span className="font-mono">.pdf</span> to your Google Drive (
+                    <span className="font-mono">{googleDrive.folderName}</span> folder) with instant
+                    local IndexedDB caching, or import a <span className="font-mono">.txt</span>/
                     <span className="font-mono">.md</span> transcript.
                   </div>
                   <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded bg-surface-container-lowest border border-outline-variant font-label text-label-sm text-primary hover:bg-surface-container cursor-pointer shrink-0">
-                    {uploadingPdf && (
+                    {(uploadingPdf || driveUploading) && (
                       <span
                         className="material-symbols-outlined text-[14px] animate-spin"
                         aria-hidden="true"
@@ -407,36 +497,141 @@ export const WorkspaceDialogs: React.FC<WorkspaceDialogsProps> = ({
                         progress_activity
                       </span>
                     )}
-                    <span>{uploadingPdf ? 'Saving locally...' : 'Choose PDF / Text'}</span>
+                    <span>
+                      {uploadingPdf
+                        ? 'Validating PDF...'
+                        : driveUploading
+                        ? 'Uploading to Drive...'
+                        : 'Choose PDF / Text'}
+                    </span>
                     <input
                       type="file"
                       accept=".pdf,.txt,.md,application/pdf"
-                      disabled={uploadingPdf}
+                      disabled={uploadingPdf || driveUploading}
                       onChange={handleFileUpload}
                       className="hidden"
                     />
                   </label>
                 </div>
 
-                <div className="flex items-start gap-2 text-body-sm text-on-surface-variant bg-surface-container-lowest border border-outline-variant/60 rounded px-2.5 py-2">
-                  <span
-                    className="material-symbols-outlined text-[16px] text-primary shrink-0 mt-0.5"
-                    aria-hidden="true"
-                  >
-                    devices
-                  </span>
-                  <span>
-                    Local PDFs persist across refresh, logout, and login on this browser, and{' '}
-                    <strong className="text-on-surface">do not automatically sync across devices</strong>.
-                    Document metadata, notes, and canvas links sync via Firestore.
-                  </span>
+                {/* Google Drive Connection & Cloud Sync Strip */}
+                <div className="flex flex-wrap items-center justify-between gap-2 text-body-sm bg-surface-container-lowest border border-outline-variant/60 rounded px-2.5 py-2">
+                  <div className="flex items-center gap-2 min-w-0 flex-1">
+                    <span
+                      className={`material-symbols-outlined text-[16px] shrink-0 ${
+                        googleDrive.isConnected
+                          ? 'text-success'
+                          : googleDrive.status === 'expired' || googleDrive.status === 'revoked'
+                          ? 'text-warning'
+                          : 'text-primary'
+                      }`}
+                      aria-hidden="true"
+                    >
+                      {googleDrive.isConnected ? 'cloud_done' : 'add_to_drive'}
+                    </span>
+                    <span className="text-on-surface-variant">
+                      {googleDrive.isConnected ? (
+                        <>
+                          <strong className="text-success">Google Drive Connected</strong> — PDFs
+                          upload to your <span className="font-mono">{googleDrive.folderName}</span>{' '}
+                          folder and sync across devices.
+                        </>
+                      ) : googleDrive.isConfigured ? (
+                        <>
+                          <strong className="text-on-surface">Google Drive not connected.</strong>{' '}
+                          PDFs will request Drive access on upload, or stay cached locally if declined.
+                        </>
+                      ) : (
+                        <>
+                          <strong className="text-on-surface">Local browser cache mode.</strong> Set{' '}
+                          <span className="font-mono">VITE_GOOGLE_CLIENT_ID</span> to enable Google
+                          Drive cross-device PDF sync.
+                        </>
+                      )}
+                    </span>
+                  </div>
+                  {googleDrive.isConfigured && !googleDrive.isConnected && (
+                    <button
+                      type="button"
+                      disabled={googleDrive.status === 'connecting' || driveUploading}
+                      onClick={() => void googleDrive.connectDrive({ prompt: 'consent' })}
+                      className="px-2.5 py-1 rounded bg-primary text-on-primary font-label text-label-sm hover:bg-primary-container cursor-pointer shrink-0 disabled:opacity-50"
+                    >
+                      {googleDrive.status === 'connecting'
+                        ? 'Connecting...'
+                        : 'Connect Google Drive'}
+                    </button>
+                  )}
                 </div>
+
+                {/* Live Resumable Google Drive Upload Progress */}
+                {driveUploading && driveUploadProgress && (
+                  <div className="flex flex-col gap-1 bg-surface-container-lowest border border-accent-blue/35 rounded px-3 py-2">
+                    <div className="flex items-center justify-between gap-2 font-mono text-mono-sm text-primary">
+                      <span className="truncate">{driveUploadProgress.stage}</span>
+                      <span className="tabular-nums shrink-0">
+                        {driveUploadProgress.percent}%
+                        {driveUploadProgress.totalBytes > 0
+                          ? ` (${formatBytes(driveUploadProgress.loadedBytes)} / ${formatBytes(
+                              driveUploadProgress.totalBytes
+                            )})`
+                          : ''}
+                      </span>
+                    </div>
+                    <div className="w-full h-1.5 rounded-full bg-surface-container overflow-hidden">
+                      <div
+                        className="h-full bg-accent-blue transition-all duration-150"
+                        style={{ width: `${Math.max(4, driveUploadProgress.percent)}%` }}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {/* Real Cloud Saved Confirmation */}
+                {stagedDriveFileId && !driveUploading && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded bg-success-container/70 border border-success/35 text-body-sm text-success">
+                    <span className="inline-flex items-center gap-1.5 font-medium">
+                      <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
+                        cloud_done
+                      </span>
+                      Cloud Saved to Google Drive ({googleDrive.folderName})
+                    </span>
+                    <span className="font-mono text-mono-sm opacity-90">
+                      ID: {stagedDriveFileId.slice(0, 14)}…
+                    </span>
+                  </div>
+                )}
+
+                {/* Drive Upload Error + Safe Retry */}
+                {driveUploadError && !driveUploading && (
+                  <div
+                    role="alert"
+                    className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-2 rounded bg-warning-container/65 border border-warning/40 text-body-sm text-on-surface"
+                  >
+                    <span className="flex-1 min-w-[200px]">{driveUploadError}</span>
+                    {stagedFile && stagedDocId && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void uploadStagedPdfToDrive(
+                            stagedFile,
+                            docFilename || stagedFile.name,
+                            stagedDocId
+                          )
+                        }
+                        className="px-2.5 py-1 rounded bg-primary text-on-primary font-label text-label-sm hover:bg-primary-container cursor-pointer shrink-0"
+                      >
+                        Retry Drive Upload
+                      </button>
+                    )}
+                  </div>
+                )}
 
                 {quotaInfo && (
                   <div className="flex flex-col gap-1 pt-0.5">
                     <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-mono-sm text-on-surface-variant">
                       <span>
-                        Your local PDFs: {quotaInfo.userPdfCount}{' '}
+                        Local cache: {quotaInfo.userPdfCount}{' '}
                         {quotaInfo.userPdfCount === 1 ? 'file' : 'files'} (
                         {formatBytes(quotaInfo.userPdfBytes)})
                       </span>
@@ -550,8 +745,12 @@ export const WorkspaceDialogs: React.FC<WorkspaceDialogsProps> = ({
                 <Button variant="secondary" onClick={handleCloseWithCleanup}>
                   Cancel
                 </Button>
-                <Button variant="primary" type="submit" disabled={uploadingPdf}>
-                  {uploadingPdf ? 'Saving PDF...' : 'Add to Reader'}
+                <Button variant="primary" type="submit" disabled={uploadingPdf || driveUploading}>
+                  {uploadingPdf
+                    ? 'Saving PDF...'
+                    : driveUploading
+                    ? 'Uploading to Drive...'
+                    : 'Add to Reader'}
                 </Button>
               </div>
 
@@ -582,9 +781,16 @@ export const WorkspaceDialogs: React.FC<WorkspaceDialogsProps> = ({
                           <span className="font-mono text-mono-sm text-on-surface truncate">
                             {docItem.filename}
                           </span>
-                          <span className="font-label text-label-sm text-success shrink-0">
-                            Open
-                          </span>
+                          {docItem.driveFileId ? (
+                            <span className="font-label text-label-sm text-success shrink-0">
+                              Cloud Saved
+                              {docItem.editedVersionCount ? ` · v${docItem.editedVersionCount}` : ''}
+                            </span>
+                          ) : (
+                            <span className="font-label text-label-sm text-on-surface-variant shrink-0">
+                              Local Only
+                            </span>
+                          )}
                         </div>
                         <div className="flex items-center gap-2.5 shrink-0">
                           <button
@@ -624,7 +830,7 @@ export const WorkspaceDialogs: React.FC<WorkspaceDialogsProps> = ({
                             {closedDoc.filename}
                           </span>
                           <span className="font-label text-label-sm text-on-surface-variant shrink-0">
-                            Closed
+                            {closedDoc.driveFileId ? 'Closed · Cloud' : 'Closed'}
                           </span>
                         </div>
                         <div className="flex items-center gap-2.5 shrink-0">
@@ -668,10 +874,18 @@ export const WorkspaceDialogs: React.FC<WorkspaceDialogsProps> = ({
                     {pendingRemoveDoc.filename}
                   </div>
                   <div className="text-body-sm text-on-surface-variant mt-0.5">
-                    {isLocalIndexedDbPath(pendingRemoveDoc.storagePath)
+                    {pendingRemoveDoc.driveFileId
+                      ? `Cloud Saved in Google Drive (${googleDrive.folderName}) · Metadata synced in Firestore.`
+                      : isLocalIndexedDbPath(pendingRemoveDoc.storagePath)
                       ? 'PDF file stored locally on this device (IndexedDB) · Metadata synced in Firestore.'
                       : 'Metadata synced in your private Firestore workspace.'}
                   </div>
+                  {pendingRemoveDoc.editedDriveFileId && (
+                    <div className="font-mono text-mono-sm text-success mt-1">
+                      Latest edited version in Drive:{' '}
+                      {pendingRemoveDoc.editedFilename || `Edited v${pendingRemoveDoc.editedVersionCount ?? 1}`}
+                    </div>
+                  )}
                 </div>
               </div>
 
@@ -771,41 +985,77 @@ export const WorkspaceDialogs: React.FC<WorkspaceDialogsProps> = ({
                 </div>
 
                 {confirmPermanentDelete && (
-                  <div className="pt-2 border-t border-error/25 flex flex-wrap items-center justify-between gap-2">
-                    <span className="font-label text-label-sm text-error">
-                      Confirm permanent deletion of {pendingRemoveDoc.filename}?
-                    </span>
-                    <div className="flex items-center gap-2">
-                      <Button
-                        variant="secondary"
-                        disabled={deletingDoc}
-                        onClick={() => setConfirmPermanentDelete(false)}
-                      >
-                        Keep File
-                      </Button>
-                      <Button
-                        variant="danger"
-                        disabled={deletingDoc}
-                        onClick={async () => {
-                          setDeleteDocError(null);
-                          setDeletingDoc(true);
-                          try {
-                            await onDeleteDocumentPermanently(pendingRemoveDoc.id);
-                            setConfirmPermanentDelete(false);
-                            onClose();
-                          } catch (err) {
-                            setDeleteDocError(
-                              err instanceof Error
-                                ? err.message
-                                : 'Unable to delete document. Please try again.'
-                            );
-                          } finally {
-                            setDeletingDoc(false);
-                          }
-                        }}
-                      >
-                        {deletingDoc ? 'Deleting...' : 'Confirm Permanent Delete'}
-                      </Button>
+                  <div className="pt-2 border-t border-error/25 flex flex-col gap-2.5">
+                    {(pendingRemoveDoc.driveFileId || pendingRemoveDoc.editedDriveFileId) && (
+                      <label className="flex items-start gap-2 text-body-sm text-on-surface cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={alsoDeleteFromDrive}
+                          disabled={deletingDoc || !googleDrive.isConfigured}
+                          onChange={(e) => setAlsoDeleteFromDrive(e.target.checked)}
+                          className="mt-0.5 w-4 h-4 accent-error cursor-pointer shrink-0"
+                        />
+                        <span>
+                          Also permanently delete the cloud PDF copy from my Google Drive (
+                          {pendingRemoveDoc.editedDriveFileId
+                            ? 'original and latest edited version'
+                            : 'original file'}
+                          ). Leave unchecked to keep the file in Google Drive.
+                        </span>
+                      </label>
+                    )}
+
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-label text-label-sm text-error">
+                        Confirm permanent deletion of {pendingRemoveDoc.filename}?
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <Button
+                          variant="secondary"
+                          disabled={deletingDoc}
+                          onClick={() => setConfirmPermanentDelete(false)}
+                        >
+                          Keep File
+                        </Button>
+                        <Button
+                          variant="danger"
+                          disabled={deletingDoc}
+                          onClick={async () => {
+                            setDeleteDocError(null);
+                            setDeletingDoc(true);
+                            try {
+                              if (alsoDeleteFromDrive) {
+                                if (pendingRemoveDoc.driveFileId) {
+                                  await googleDrive.deleteDriveFileWithAuth(
+                                    pendingRemoveDoc.driveFileId,
+                                    { interactive: true }
+                                  );
+                                }
+                                if (pendingRemoveDoc.editedDriveFileId) {
+                                  await googleDrive.deleteDriveFileWithAuth(
+                                    pendingRemoveDoc.editedDriveFileId,
+                                    { interactive: true }
+                                  );
+                                }
+                              }
+                              await onDeleteDocumentPermanently(pendingRemoveDoc.id);
+                              setConfirmPermanentDelete(false);
+                              setAlsoDeleteFromDrive(false);
+                              onClose();
+                            } catch (err) {
+                              setDeleteDocError(
+                                err instanceof Error
+                                  ? err.message
+                                  : 'Unable to delete document. Please try again.'
+                              );
+                            } finally {
+                              setDeletingDoc(false);
+                            }
+                          }}
+                        >
+                          {deletingDoc ? 'Deleting...' : 'Confirm Permanent Delete'}
+                        </Button>
+                      </div>
                     </div>
                   </div>
                 )}
@@ -1152,6 +1402,98 @@ export const WorkspaceDialogs: React.FC<WorkspaceDialogsProps> = ({
                     {verificationNotice}
                   </p>
                 )}
+              </div>
+
+              {/* Google Drive Cloud PDF Sync Settings */}
+              <div className="p-4 rounded border border-outline-variant bg-surface-container-low flex flex-col gap-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="font-title text-title-sm text-primary">
+                      Google Drive Cloud Storage
+                    </div>
+                    <div className="text-body-sm text-on-surface-variant">
+                      Store and sync your original and edited PDFs across devices using your own
+                      Google Drive (<span className="font-mono">{googleDrive.folderName}</span>{' '}
+                      folder).
+                    </div>
+                  </div>
+                  <span
+                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full font-label text-label-sm ${
+                      googleDrive.isConnected
+                        ? 'bg-success-container text-success'
+                        : googleDrive.status === 'expired' || googleDrive.status === 'revoked'
+                        ? 'bg-warning-container text-warning'
+                        : googleDrive.status === 'error'
+                        ? 'bg-error-container text-error'
+                        : 'bg-surface-container text-on-surface-variant'
+                    }`}
+                  >
+                    {googleDrive.isConnected
+                      ? 'Connected'
+                      : googleDrive.status === 'connecting'
+                      ? 'Connecting...'
+                      : googleDrive.status === 'expired'
+                      ? 'Session Expired'
+                      : googleDrive.status === 'revoked'
+                      ? 'Permission Revoked'
+                      : googleDrive.status === 'not_configured'
+                      ? 'Client ID Missing'
+                      : 'Not Connected'}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 font-mono text-mono-sm">
+                  <div className="bg-surface-container-lowest border border-outline-variant/60 rounded px-2.5 py-1.5 flex items-center justify-between gap-2">
+                    <span className="text-on-surface-variant">Scope</span>
+                    <span className="text-on-surface font-semibold">drive.file</span>
+                  </div>
+                  <div className="bg-surface-container-lowest border border-outline-variant/60 rounded px-2.5 py-1.5 flex items-center justify-between gap-2">
+                    <span className="text-on-surface-variant">Token Storage</span>
+                    <span className="text-on-surface font-semibold">Memory Only</span>
+                  </div>
+                </div>
+
+                {!googleDrive.isConfigured && (
+                  <p className="text-body-sm text-warning bg-warning-container/60 border border-warning/35 rounded p-2.5">
+                    Configure <span className="font-mono">VITE_GOOGLE_CLIENT_ID</span> in your
+                    environment variables and add your site origin under Authorized JavaScript
+                    Origins in Google Cloud Console.
+                  </p>
+                )}
+
+                {googleDrive.error && (
+                  <p
+                    role="alert"
+                    className="text-body-sm text-error bg-error-container/45 border border-error/30 rounded p-2.5"
+                  >
+                    {googleDrive.error}
+                  </p>
+                )}
+
+                <div className="flex flex-wrap items-center justify-end gap-2">
+                  {googleDrive.isConnected ? (
+                    <Button
+                      variant="secondary"
+                      icon="link_off"
+                      onClick={() => void googleDrive.disconnectDrive()}
+                    >
+                      Disconnect Google Drive
+                    </Button>
+                  ) : (
+                    <Button
+                      variant="primary"
+                      icon="add_to_drive"
+                      disabled={!googleDrive.isConfigured || googleDrive.status === 'connecting'}
+                      onClick={() => void googleDrive.connectDrive({ prompt: 'consent' })}
+                    >
+                      {googleDrive.status === 'connecting'
+                        ? 'Connecting...'
+                        : googleDrive.status === 'expired' || googleDrive.status === 'revoked'
+                        ? 'Reconnect Google Drive'
+                        : 'Connect Google Drive'}
+                    </Button>
+                  )}
+                </div>
               </div>
 
               <label className="flex items-center justify-between gap-4 p-3 rounded border border-outline-variant cursor-pointer">

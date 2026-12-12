@@ -91,6 +91,14 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isOptionalDriveId(val) {
+      return val is string && val.size() <= 200 && val.matches('^[a-zA-Z0-9_\\-]*$');
+    }
+
+    function isOptionalIsoDate(val) {
+      return val is string && val.size() <= 40;
+    }
+
     function isValidProjectDocument(data, projectId) {
       return data.keys().hasAll([
           'ownerId', 'projectId', 'filename', 'icon', 'storagePath',
@@ -98,7 +106,9 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'ownerId', 'projectId', 'filename', 'icon', 'storagePath',
-          'totalPages', 'currentPage', 'createdAt', 'updatedAt'
+          'totalPages', 'currentPage', 'createdAt', 'updatedAt',
+          'driveFileId', 'driveFolderId', 'fileSize', 'mimeType', 'uploadedAt',
+          'editedDriveFileId', 'editedFilename', 'editedVersionCount', 'editedUpdatedAt'
         ])
         && isValidId(data.ownerId)
         && data.ownerId == request.auth.uid
@@ -109,6 +119,16 @@ service cloud.firestore {
         && data.storagePath is string && data.storagePath.size() <= 500
         && data.totalPages is int && data.totalPages >= 1 && data.totalPages <= 5000
         && data.currentPage is int && data.currentPage >= 1 && data.currentPage <= data.totalPages
+        && (!('driveFileId' in data) || isOptionalDriveId(data.driveFileId))
+        && (!('driveFolderId' in data) || isOptionalDriveId(data.driveFolderId))
+        && (!('fileSize' in data) || (data.fileSize is int && data.fileSize >= 0 && data.fileSize <= 104857600))
+        && (!('mimeType' in data) || (data.mimeType is string && data.mimeType in ['', 'application/pdf']))
+        && (!('uploadedAt' in data) || isOptionalIsoDate(data.uploadedAt))
+        && (!('editedDriveFileId' in data) || isOptionalDriveId(data.editedDriveFileId))
+        && (!('editedDriveFileId' in data) || data.editedDriveFileId == '' || !('driveFileId' in data) || data.editedDriveFileId != data.driveFileId)
+        && (!('editedFilename' in data) || (data.editedFilename is string && data.editedFilename.size() <= 220))
+        && (!('editedVersionCount' in data) || (data.editedVersionCount is int && data.editedVersionCount >= 0 && data.editedVersionCount <= 1000))
+        && (!('editedUpdatedAt' in data) || isOptionalIsoDate(data.editedUpdatedAt))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -300,8 +320,17 @@ service cloud.firestore {
           && (
             // Action: Update reading page
             incoming().diff(existing()).affectedKeys().hasOnly(['currentPage', 'updatedAt']) ||
-            // Action: Update document metadata or storage attachment
-            incoming().diff(existing()).affectedKeys().hasOnly(['filename', 'icon', 'storagePath', 'totalPages', 'updatedAt'])
+            // Action: Update document metadata, local cache path, Google Drive file link, or edited version metadata
+            (
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'filename', 'icon', 'storagePath', 'totalPages',
+                'driveFileId', 'driveFolderId', 'fileSize', 'mimeType', 'uploadedAt',
+                'editedDriveFileId', 'editedFilename', 'editedVersionCount', 'editedUpdatedAt',
+                'updatedAt'
+              ])
+              // Never silently overwrite or delete an already-attached original Google Drive file ID
+              && (!('driveFileId' in existing()) || existing().driveFileId == '' || ('driveFileId' in incoming() && incoming().driveFileId == existing().driveFileId))
+            )
           );
 
         allow delete: if isSignedIn()

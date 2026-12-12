@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { useGoogleDrive } from '../../context/GoogleDriveContext';
 import { UseFirebaseStatusState } from '../../hooks/useFirebaseStatus';
 import { Button } from '../ui/Button';
 import { IconButton } from '../ui/IconButton';
@@ -30,9 +31,11 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
   onOpenExport,
   onOpenSettings,
 }) => {
+  const googleDrive = useGoogleDrive();
   const [isEditingTitle, setIsEditingTitle] = useState(false);
   const [draftTitle, setDraftTitle] = useState(matterTitle);
   const [showConnPopover, setShowConnPopover] = useState(false);
+  const [showDrivePopover, setShowDrivePopover] = useState(false);
   const [showAccountMenu, setShowAccountMenu] = useState(false);
 
   const userInitials = (() => {
@@ -74,6 +77,41 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
       : firebaseStatus.status === 'configuration_missing'
       ? 'cloud_off'
       : 'sync';
+
+  const driveToneClass =
+    googleDrive.status === 'connected'
+      ? 'bg-success-container text-success'
+      : googleDrive.status === 'expired' || googleDrive.status === 'revoked'
+      ? 'bg-warning-container text-warning'
+      : googleDrive.status === 'error'
+      ? 'bg-error-container text-error'
+      : googleDrive.status === 'connecting'
+      ? 'bg-accent-blue-soft text-accent-blue'
+      : 'bg-surface-container text-on-surface-variant hover:text-primary';
+
+  const driveIcon =
+    googleDrive.status === 'connected'
+      ? 'add_to_drive'
+      : googleDrive.status === 'connecting'
+      ? 'sync'
+      : googleDrive.status === 'expired' || googleDrive.status === 'revoked'
+      ? 'warning'
+      : googleDrive.status === 'error'
+      ? 'cloud_off'
+      : 'add_to_drive';
+
+  const driveLabel =
+    googleDrive.status === 'connected'
+      ? 'Drive Connected'
+      : googleDrive.status === 'connecting'
+      ? 'Connecting...'
+      : googleDrive.status === 'expired'
+      ? 'Drive Expired'
+      : googleDrive.status === 'revoked'
+      ? 'Drive Reconnect'
+      : googleDrive.status === 'not_configured'
+      ? 'Drive Setup'
+      : 'Connect Drive';
 
   return (
     <header className="bg-surface-container-lowest border-b border-outline-variant px-gutter-sm sm:px-gutter-md py-gutter-sm flex items-center justify-between gap-gutter-sm sm:gap-gutter-md z-20 shrink-0">
@@ -231,6 +269,121 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
                   >
                     {firebaseStatus.status === 'checking' ? 'Testing...' : 'Re-test'}
                   </button>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Google Drive Cloud PDF Sync Status & Connect/Disconnect Popover */}
+          <div className="relative shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                setShowConnPopover(false);
+                setShowAccountMenu(false);
+                setShowDrivePopover((prev) => !prev);
+              }}
+              aria-expanded={showDrivePopover}
+              aria-label={`Google Drive status: ${driveLabel}`}
+              title={
+                googleDrive.isConnected
+                  ? `Connected to Google Drive (${googleDrive.folderName} folder)`
+                  : 'Connect Google Drive to sync PDFs across devices'
+              }
+              className={`inline-flex items-center gap-gutter-xs px-gutter-sm py-gutter-xs rounded-full cursor-pointer transition-opacity hover:opacity-90 ${driveToneClass}`}
+            >
+              <span
+                className={`material-symbols-outlined text-[14px] ${
+                  googleDrive.status === 'connecting' ? 'animate-spin' : ''
+                }`}
+                aria-hidden="true"
+              >
+                {driveIcon}
+              </span>
+              <span className="hidden md:inline font-label text-label-sm whitespace-nowrap">
+                {driveLabel}
+              </span>
+            </button>
+
+            {showDrivePopover && (
+              <div className="absolute left-0 top-full mt-2 w-80 max-w-[calc(100vw-2rem)] bg-surface-container-lowest border border-outline-variant rounded-lg shadow-xl p-4 z-40 flex flex-col gap-3">
+                <div className="flex items-center justify-between gap-2 border-b border-surface-container pb-2">
+                  <span className="font-title text-title-sm text-primary">
+                    Google Drive PDF Sync
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowDrivePopover(false)}
+                    aria-label="Close Google Drive panel"
+                    className="text-on-surface-variant hover:text-primary cursor-pointer"
+                  >
+                    <span className="material-symbols-outlined text-[16px]">close</span>
+                  </button>
+                </div>
+
+                <div className="flex flex-col gap-1.5 font-mono text-mono-sm">
+                  <div className="flex items-center justify-between">
+                    <span className="text-on-surface-variant">Connection</span>
+                    <span className="font-semibold text-on-surface">{driveLabel}</span>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span className="text-on-surface-variant">Drive Folder</span>
+                    <span className="text-on-surface">{googleDrive.folderName}</span>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span className="text-on-surface-variant">Scope</span>
+                    <span className="text-on-surface">drive.file (app files only)</span>
+                  </div>
+                </div>
+
+                {!googleDrive.isConfigured && (
+                  <p className="text-body-sm text-warning bg-warning-container/60 border border-warning/35 rounded p-2.5">
+                    Set <span className="font-mono">VITE_GOOGLE_CLIENT_ID</span> in your environment
+                    to authorize Google Drive. Local IndexedDB PDFs continue working offline.
+                  </p>
+                )}
+
+                {googleDrive.error && (
+                  <p
+                    role="alert"
+                    className="text-body-sm text-error bg-error-container/45 border border-error/30 rounded p-2.5"
+                  >
+                    {googleDrive.error}
+                  </p>
+                )}
+
+                <p className="text-body-sm text-on-surface-variant">
+                  Separate from Firebase sign-in. Access tokens stay in browser memory only and are
+                  never stored in Firestore or localStorage.
+                </p>
+
+                <div className="flex items-center justify-end gap-2 pt-1">
+                  {googleDrive.isConnected ? (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await googleDrive.disconnectDrive();
+                      }}
+                      className="px-3 py-1.5 rounded border border-outline-variant bg-surface-container-low text-on-surface hover:text-error hover:border-error/40 font-label text-label-sm cursor-pointer"
+                    >
+                      Disconnect Drive
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={googleDrive.status === 'connecting' || !googleDrive.isConfigured}
+                      onClick={async () => {
+                        await googleDrive.connectDrive({ prompt: 'consent' });
+                      }}
+                      className="px-3 py-1.5 rounded bg-primary text-on-primary font-label text-label-sm hover:bg-primary-container cursor-pointer disabled:opacity-50"
+                    >
+                      {googleDrive.status === 'connecting'
+                        ? 'Connecting...'
+                        : googleDrive.status === 'expired' || googleDrive.status === 'revoked'
+                        ? 'Reconnect Google Drive'
+                        : 'Connect Google Drive'}
+                    </button>
+                  )}
                 </div>
               </div>
             )}

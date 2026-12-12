@@ -92,7 +92,7 @@
     },
     "ProjectDocument": {
       "title": "ProjectDocument",
-      "description": "Metadata for a legal PDF authority attached to a project, optionally backed by private Firebase Storage.",
+      "description": "Metadata for a legal PDF authority attached to a project, backed by local IndexedDB cache and optional Google Drive cloud storage.",
       "type": "object",
       "properties": {
         "ownerId": {
@@ -119,6 +119,40 @@
         "storagePath": {
           "type": "string",
           "maxLength": 500
+        },
+        "driveFileId": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "driveFolderId": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "fileSize": {
+          "type": "integer"
+        },
+        "mimeType": {
+          "type": "string",
+          "enum": ["", "application/pdf"]
+        },
+        "uploadedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "editedDriveFileId": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "editedFilename": {
+          "type": "string",
+          "maxLength": 220
+        },
+        "editedVersionCount": {
+          "type": "integer"
+        },
+        "editedUpdatedAt": {
+          "type": "string",
+          "format": "date-time"
         },
         "totalPages": {
           "type": "integer"

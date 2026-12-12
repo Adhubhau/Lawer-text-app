@@ -145,6 +145,7 @@ export const ProjectWorkspaceScreen: React.FC = () => {
           onRequestRemoveDoc={handleRequestRemoveDoc}
           onRenameDoc={store.renameDocument}
           onAttachLocalPdf={store.attachLocalPdfToDocument}
+          onUpdateDocumentCloudMetadata={store.updateDocumentCloudMetadata}
           onSyncDocumentPages={store.syncDocumentPages}
           onReopenDocument={store.reopenDocument}
           onChangePage={store.changePage}

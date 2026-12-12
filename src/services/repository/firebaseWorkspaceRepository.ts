@@ -44,6 +44,17 @@ function arraysEqual(a: unknown, b: string[]): boolean {
   return true;
 }
 
+function sanitizeDriveId(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const cleaned = raw.trim().slice(0, 200);
+  return /^[a-zA-Z0-9_-]+$/.test(cleaned) ? cleaned : '';
+}
+
+function sanitizeIsoString(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return raw.trim().slice(0, 40);
+}
+
 function buildFallbackDocumentFromMetadata(
   docId: string,
   data: Record<string, unknown>
@@ -55,6 +66,24 @@ function buildFallbackDocumentFromMetadata(
   const icon =
     data.icon === 'description' || data.icon === 'gavel' ? data.icon : 'picture_as_pdf';
   const storagePath = typeof data.storagePath === 'string' ? data.storagePath : undefined;
+  const driveFileId = sanitizeDriveId(data.driveFileId) || undefined;
+  const driveFolderId = sanitizeDriveId(data.driveFolderId) || undefined;
+  const fileSize =
+    typeof data.fileSize === 'number' && data.fileSize > 0
+      ? clamp(Math.round(data.fileSize), 0, 104857600)
+      : undefined;
+  const mimeType = data.mimeType === 'application/pdf' ? 'application/pdf' : undefined;
+  const uploadedAt = sanitizeIsoString(data.uploadedAt) || undefined;
+  const editedDriveFileId = sanitizeDriveId(data.editedDriveFileId) || undefined;
+  const editedFilename =
+    typeof data.editedFilename === 'string' && data.editedFilename
+      ? data.editedFilename.slice(0, 220)
+      : undefined;
+  const editedVersionCount =
+    typeof data.editedVersionCount === 'number' && data.editedVersionCount > 0
+      ? clamp(Math.round(data.editedVersionCount), 0, 1000)
+      : undefined;
+  const editedUpdatedAt = sanitizeIsoString(data.editedUpdatedAt) || undefined;
   const isLocalPdf = isLocalIndexedDbPath(storagePath);
 
   return {
@@ -63,23 +92,37 @@ function buildFallbackDocumentFromMetadata(
     filename,
     icon,
     storagePath: storagePath || undefined,
+    driveFileId,
+    driveFolderId,
+    fileSize,
+    mimeType,
+    uploadedAt,
+    editedDriveFileId,
+    editedFilename,
+    editedVersionCount,
+    editedUpdatedAt,
+    cloudSyncStatus: driveFileId ? 'cloud_saved' : 'local_only',
     totalPages,
     currentPage,
     strokes: [],
     pages: [
       {
         pageNumber: currentPage,
-        courtHeader: 'SYNCED LEGAL AUTHORITY',
+        courtHeader: driveFileId ? 'GOOGLE DRIVE CLOUD DOCUMENT' : 'SYNCED LEGAL AUTHORITY',
         caseTitle: filename.replace(/\.pdf$/i, '').replace(/[_-]+/g, ' '),
-        citationLine: isLocalPdf
+        citationLine: driveFileId
+          ? 'Saved in your Google Drive · Metadata synced via Firestore'
+          : isLocalPdf
           ? 'Metadata synced in Firestore · PDF stored locally on upload device'
           : 'Synced document metadata',
         paragraphs: [
           {
             id: `${docId}-p-1`,
             number: '1',
-            text: isLocalPdf
-              ? 'This document metadata is synced with your account. Its PDF binary is stored locally in the browser where it was uploaded and does not automatically sync across devices.'
+            text: driveFileId
+              ? 'This PDF is stored in your Google Drive ("Lawyer Text" folder). Connect Google Drive to download, open it in the PDF reader, and cache it locally on this device.'
+              : isLocalPdf
+              ? 'This document metadata is synced with your account. Its PDF binary is stored locally in the browser where it was uploaded. Connect Google Drive to sync PDFs across devices.'
               : 'Synced document metadata loaded from your private workspace.',
             annotations: [],
           },
@@ -165,6 +208,51 @@ export class FirebaseWorkspaceRepository implements WorkspaceRepository {
         (d) => ({ ...d })
       );
 
+      const mergeRemoteDriveMetadata = (
+        target: LegalDocument,
+        data: Record<string, unknown>
+      ) => {
+        if (typeof data.filename === 'string' && data.filename) {
+          target.filename = data.filename;
+        }
+        if (typeof data.storagePath === 'string' && data.storagePath && !target.storagePath) {
+          target.storagePath = data.storagePath;
+        }
+        const remoteDriveId = sanitizeDriveId(data.driveFileId);
+        if (remoteDriveId) {
+          target.driveFileId = remoteDriveId;
+          target.cloudSyncStatus = 'cloud_saved';
+        }
+        const remoteFolderId = sanitizeDriveId(data.driveFolderId);
+        if (remoteFolderId) {
+          target.driveFolderId = remoteFolderId;
+        }
+        if (typeof data.fileSize === 'number' && data.fileSize > 0) {
+          target.fileSize = Math.round(data.fileSize);
+        }
+        if (data.mimeType === 'application/pdf') {
+          target.mimeType = 'application/pdf';
+        }
+        const remoteUploadedAt = sanitizeIsoString(data.uploadedAt);
+        if (remoteUploadedAt) {
+          target.uploadedAt = remoteUploadedAt;
+        }
+        const remoteEditedId = sanitizeDriveId(data.editedDriveFileId);
+        if (remoteEditedId) {
+          target.editedDriveFileId = remoteEditedId;
+        }
+        if (typeof data.editedFilename === 'string' && data.editedFilename) {
+          target.editedFilename = data.editedFilename.slice(0, 220);
+        }
+        if (typeof data.editedVersionCount === 'number' && data.editedVersionCount > 0) {
+          target.editedVersionCount = Math.round(data.editedVersionCount);
+        }
+        const remoteEditedAt = sanitizeIsoString(data.editedUpdatedAt);
+        if (remoteEditedAt) {
+          target.editedUpdatedAt = remoteEditedAt;
+        }
+      };
+
       for (const remoteDoc of docsSnap.docs) {
         const data = remoteDoc.data();
         const remoteId = remoteDoc.id;
@@ -172,20 +260,11 @@ export class FirebaseWorkspaceRepository implements WorkspaceRepository {
         const closedIdx = mergedClosedDocs.findIndex((d) => d.id === remoteId);
 
         if (openIdx !== -1) {
-          const existing = mergedOpenDocs[openIdx];
-          if (typeof data.filename === 'string' && data.filename) {
-            existing.filename = data.filename;
-          }
-          if (typeof data.storagePath === 'string' && data.storagePath && !existing.storagePath) {
-            existing.storagePath = data.storagePath;
-          }
+          mergeRemoteDriveMetadata(mergedOpenDocs[openIdx], data);
           continue;
         }
         if (closedIdx !== -1) {
-          const existingClosed = mergedClosedDocs[closedIdx];
-          if (typeof data.filename === 'string' && data.filename) {
-            existingClosed.filename = data.filename;
-          }
+          mergeRemoteDriveMetadata(mergedClosedDocs[closedIdx], data);
           continue;
         }
 
@@ -403,9 +482,24 @@ export class FirebaseWorkspaceRepository implements WorkspaceRepository {
           safeTotalPages
         );
         const safeStoragePath = (documentItem.storagePath ?? '').slice(0, 500);
+        const safeDriveFileId = sanitizeDriveId(documentItem.driveFileId);
+        const safeDriveFolderId = sanitizeDriveId(documentItem.driveFolderId);
+        const safeFileSize =
+          typeof documentItem.fileSize === 'number' && documentItem.fileSize > 0
+            ? clamp(Math.round(documentItem.fileSize), 0, 104857600)
+            : 0;
+        const safeMimeType = documentItem.mimeType === 'application/pdf' ? 'application/pdf' : '';
+        const safeUploadedAt = sanitizeIsoString(documentItem.uploadedAt);
+        const safeEditedDriveFileId = sanitizeDriveId(documentItem.editedDriveFileId);
+        const safeEditedFilename = (documentItem.editedFilename ?? '').slice(0, 220);
+        const safeEditedVersionCount =
+          typeof documentItem.editedVersionCount === 'number' && documentItem.editedVersionCount > 0
+            ? clamp(Math.round(documentItem.editedVersionCount), 0, 1000)
+            : 0;
+        const safeEditedUpdatedAt = sanitizeIsoString(documentItem.editedUpdatedAt);
 
         if (!existingDoc) {
-          primaryBatch.set(docRef, {
+          const createPayload: Record<string, unknown> = {
             ownerId: user.uid,
             projectId,
             filename: safeFilename,
@@ -415,24 +509,84 @@ export class FirebaseWorkspaceRepository implements WorkspaceRepository {
             currentPage: safeCurrentPage,
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
-          });
+          };
+          if (safeDriveFileId) createPayload.driveFileId = safeDriveFileId;
+          if (safeDriveFolderId) createPayload.driveFolderId = safeDriveFolderId;
+          if (safeFileSize > 0) createPayload.fileSize = safeFileSize;
+          if (safeMimeType) createPayload.mimeType = safeMimeType;
+          if (safeUploadedAt) createPayload.uploadedAt = safeUploadedAt;
+          if (safeEditedDriveFileId) createPayload.editedDriveFileId = safeEditedDriveFileId;
+          if (safeEditedFilename) createPayload.editedFilename = safeEditedFilename;
+          if (safeEditedVersionCount > 0) createPayload.editedVersionCount = safeEditedVersionCount;
+          if (safeEditedUpdatedAt) createPayload.editedUpdatedAt = safeEditedUpdatedAt;
+
+          primaryBatch.set(docRef, createPayload);
           primaryWrites++;
         } else {
+          // Never overwrite an already-persisted original Drive file ID
+          const existingDriveId = sanitizeDriveId(existingDoc.driveFileId);
+          const resolvedDriveFileId = existingDriveId || safeDriveFileId;
+          const resolvedDriveFolderId =
+            safeDriveFolderId || sanitizeDriveId(existingDoc.driveFolderId);
+          const resolvedFileSize =
+            safeFileSize > 0 ? safeFileSize : Number(existingDoc.fileSize ?? 0);
+          const resolvedMimeType =
+            safeMimeType || (existingDoc.mimeType === 'application/pdf' ? 'application/pdf' : '');
+          const resolvedUploadedAt = safeUploadedAt || sanitizeIsoString(existingDoc.uploadedAt);
+          const resolvedEditedDriveId =
+            safeEditedDriveFileId || sanitizeDriveId(existingDoc.editedDriveFileId);
+          const resolvedEditedFilename =
+            safeEditedFilename || String(existingDoc.editedFilename ?? '').slice(0, 220);
+          const resolvedEditedVersionCount = Math.max(
+            safeEditedVersionCount,
+            Number(existingDoc.editedVersionCount ?? 0)
+          );
+          const resolvedEditedUpdatedAt =
+            safeEditedUpdatedAt || sanitizeIsoString(existingDoc.editedUpdatedAt);
+
           const metaChanged =
             existingDoc.filename !== safeFilename ||
             existingDoc.icon !== documentItem.icon ||
             existingDoc.totalPages !== safeTotalPages ||
-            (Boolean(safeStoragePath) && existingDoc.storagePath !== safeStoragePath);
+            (Boolean(safeStoragePath) && existingDoc.storagePath !== safeStoragePath) ||
+            (Boolean(resolvedDriveFileId) && existingDriveId !== resolvedDriveFileId) ||
+            (Boolean(resolvedDriveFolderId) &&
+              sanitizeDriveId(existingDoc.driveFolderId) !== resolvedDriveFolderId) ||
+            (resolvedFileSize > 0 && Number(existingDoc.fileSize ?? 0) !== resolvedFileSize) ||
+            (Boolean(resolvedMimeType) && (existingDoc.mimeType ?? '') !== resolvedMimeType) ||
+            (Boolean(resolvedUploadedAt) &&
+              sanitizeIsoString(existingDoc.uploadedAt) !== resolvedUploadedAt) ||
+            (Boolean(resolvedEditedDriveId) &&
+              sanitizeDriveId(existingDoc.editedDriveFileId) !== resolvedEditedDriveId) ||
+            (Boolean(resolvedEditedFilename) &&
+              String(existingDoc.editedFilename ?? '') !== resolvedEditedFilename) ||
+            (resolvedEditedVersionCount > 0 &&
+              Number(existingDoc.editedVersionCount ?? 0) !== resolvedEditedVersionCount) ||
+            (Boolean(resolvedEditedUpdatedAt) &&
+              sanitizeIsoString(existingDoc.editedUpdatedAt) !== resolvedEditedUpdatedAt);
           const pageChanged = existingDoc.currentPage !== safeCurrentPage;
 
           if (metaChanged) {
-            primaryBatch.update(docRef, {
+            const updatePayload: Record<string, unknown> = {
               filename: safeFilename,
               icon: documentItem.icon,
               storagePath: safeStoragePath || String(existingDoc.storagePath ?? ''),
               totalPages: safeTotalPages,
               updatedAt: serverTimestamp(),
-            });
+            };
+            if (resolvedDriveFileId) updatePayload.driveFileId = resolvedDriveFileId;
+            if (resolvedDriveFolderId) updatePayload.driveFolderId = resolvedDriveFolderId;
+            if (resolvedFileSize > 0) updatePayload.fileSize = resolvedFileSize;
+            if (resolvedMimeType) updatePayload.mimeType = resolvedMimeType;
+            if (resolvedUploadedAt) updatePayload.uploadedAt = resolvedUploadedAt;
+            if (resolvedEditedDriveId) updatePayload.editedDriveFileId = resolvedEditedDriveId;
+            if (resolvedEditedFilename) updatePayload.editedFilename = resolvedEditedFilename;
+            if (resolvedEditedVersionCount > 0) {
+              updatePayload.editedVersionCount = resolvedEditedVersionCount;
+            }
+            if (resolvedEditedUpdatedAt) updatePayload.editedUpdatedAt = resolvedEditedUpdatedAt;
+
+            primaryBatch.update(docRef, updatePayload);
             primaryWrites++;
             if (pageChanged) {
               secondaryUpdates.push(() =>

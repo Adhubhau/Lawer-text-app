@@ -14,9 +14,12 @@ import {
   containsDevanagari,
   OcrRecognizedBlock,
 } from '../../types/pdfEditor';
+import { useGoogleDrive } from '../../context/GoogleDriveContext';
 import { usePdfEditSession } from '../../hooks/usePdfEditSession';
+import { DriveTransferProgress } from '../../services/drive';
+import { triggerPdfBlobDownload } from '../../services/pdf/pdfExportService';
 import { extractPdfDocumentSummary } from '../../services/pdf/pdfjsRuntime';
-import { isLocalIndexedDbPath, pdfStorageProvider } from '../../services/storage';
+import { formatBytes, isLocalIndexedDbPath, pdfStorageProvider } from '../../services/storage';
 import { DocumentTabs } from '../ui/DocumentTabs';
 import { IconButton } from '../ui/IconButton';
 import { PdfEditSubTool, PdfEditToolbar } from './PdfEditToolbar';
@@ -46,6 +49,28 @@ interface PdfReaderPanelProps {
     storagePath: string,
     totalPages?: number,
     pages?: DocumentPage[]
+  ) => void;
+  onUpdateDocumentCloudMetadata?: (
+    docId: string,
+    patch: Partial<
+      Pick<
+        LegalDocument,
+        | 'driveFileId'
+        | 'driveFolderId'
+        | 'fileSize'
+        | 'mimeType'
+        | 'uploadedAt'
+        | 'lastModifiedAt'
+        | 'editedDriveFileId'
+        | 'editedFilename'
+        | 'editedVersionCount'
+        | 'editedUpdatedAt'
+        | 'cloudSyncStatus'
+        | 'storagePath'
+        | 'totalPages'
+        | 'pages'
+      >
+    >
   ) => void;
   onSyncDocumentPages?: (docId: string, totalPages: number) => void;
   onReopenDocument?: (docId: string) => void;
@@ -213,6 +238,7 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
   onRequestRemoveDoc,
   onRenameDoc,
   onAttachLocalPdf,
+  onUpdateDocumentCloudMetadata,
   onSyncDocumentPages,
   onReopenDocument,
   onChangePage,
@@ -249,13 +275,20 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
   const [confirmDeleteSelection, setConfirmDeleteSelection] = useState(false);
   const [confirmDeleteEditId, setConfirmDeleteEditId] = useState<string | null>(null);
 
+  const googleDrive = useGoogleDrive();
+
   // Local IndexedDB PDF Blob state (passed directly to PDF.js as Uint8Array, never iframe/blob URL)
   const [localPdfBlob, setLocalPdfBlob] = useState<Blob | null>(null);
   const [localPdfState, setLocalPdfState] = useState<
-    'idle' | 'loading' | 'ready' | 'missing_on_device' | 'error'
+    'idle' | 'loading' | 'downloading_drive' | 'needs_drive_auth' | 'ready' | 'missing_on_device' | 'error'
   >('idle');
   const [localPdfError, setLocalPdfError] = useState<string | null>(null);
   const [reattachingPdf, setReattachingPdf] = useState(false);
+  const [driveTransferProgress, setDriveTransferProgress] = useState<DriveTransferProgress | null>(null);
+  const [driveSyncing, setDriveSyncing] = useState(false);
+  const [driveStatusNotice, setDriveStatusNotice] = useState<string | null>(null);
+  const [driveStatusError, setDriveStatusError] = useState<string | null>(null);
+  const [downloadingEditedFromDrive, setDownloadingEditedFromDrive] = useState(false);
 
   const pageArticleRef = useRef<HTMLElement | null>(null);
   const paragraphRefs = useRef<Record<string, HTMLDivElement | null>>({});
@@ -304,24 +337,95 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
     setConfirmDeleteSelection(false);
     setConfirmDeleteEditId(null);
     setPreviewOriginalOnly(false);
+    setDriveStatusNotice(null);
+    setDriveStatusError(null);
   }, [activeDocId]);
 
-  // Load user's local PDF Blob from IndexedDB whenever activeDoc.storagePath or userId changes
+  const fetchAndCacheFromDrive = useCallback(
+    async (doc: LegalDocument, interactive: boolean) => {
+      if (!userId || !doc.driveFileId) return;
+      setLocalPdfState('downloading_drive');
+      setLocalPdfError(null);
+      setDriveStatusError(null);
+      setDriveTransferProgress({
+        percent: 5,
+        loadedBytes: 0,
+        totalBytes: doc.fileSize ?? 0,
+        stage: 'Fetching PDF from Google Drive...',
+      });
+
+      try {
+        const downloadedBlob = await googleDrive.downloadPdfFromDriveWithAuth(doc.driveFileId, {
+          interactive,
+          expectedSizeBytes: doc.fileSize,
+          onProgress: (p) => setDriveTransferProgress(p),
+        });
+
+        const cached = await pdfStorageProvider.savePdfBlob(
+          userId,
+          projectId,
+          doc.id,
+          doc.filename,
+          downloadedBlob
+        );
+
+        let extractedTotalPages = doc.totalPages;
+        let extractedPages: DocumentPage[] | undefined;
+        try {
+          const summary = await extractPdfDocumentSummary(downloadedBlob, doc.id, {
+            filename: doc.filename,
+          });
+          extractedTotalPages = summary.totalPages;
+          extractedPages = summary.pages;
+        } catch {
+          // PDF.js viewer will still open the validated blob directly
+        }
+
+        onUpdateDocumentCloudMetadata?.(doc.id, {
+          storagePath: cached.storagePath,
+          totalPages: extractedTotalPages,
+          pages: extractedPages,
+          cloudSyncStatus: 'cloud_saved',
+        });
+
+        setLocalPdfBlob(downloadedBlob);
+        setLocalPdfState('ready');
+        setViewOriginalPdf(true);
+        setDriveStatusNotice('Loaded from Google Drive and cached locally on this device.');
+      } catch (err) {
+        const message =
+          err instanceof Error ? err.message : 'Unable to download PDF from Google Drive.';
+        setLocalPdfBlob(null);
+        setViewOriginalPdf(false);
+        setLocalPdfState('needs_drive_auth');
+        setLocalPdfError(message);
+      } finally {
+        setDriveTransferProgress(null);
+      }
+    },
+    [userId, projectId, googleDrive, onUpdateDocumentCloudMetadata]
+  );
+
+  // Load user's PDF from local IndexedDB cache first; if absent on this device and Drive file ID exists,
+  // fetch from Google Drive automatically when connected or prompt to connect Drive.
   useEffect(() => {
     let active = true;
 
     setLocalPdfError(null);
 
-    if (!userId || !activeDoc?.storagePath) {
+    if (!userId || !activeDoc) {
       setLocalPdfBlob(null);
       setLocalPdfState('idle');
       setViewOriginalPdf(false);
       return;
     }
 
-    if (!isLocalIndexedDbPath(activeDoc.storagePath)) {
+    const hasLocalPath = isLocalIndexedDbPath(activeDoc.storagePath);
+    const hasDriveFile = Boolean(activeDoc.driveFileId);
+
+    if (!hasLocalPath && !hasDriveFile) {
       setLocalPdfBlob(null);
-      setLocalPdfState('missing_on_device');
+      setLocalPdfState(activeDoc.storagePath ? 'missing_on_device' : 'idle');
       setViewOriginalPdf(false);
       return;
     }
@@ -329,21 +433,41 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
     setLocalPdfState('loading');
     setLocalPdfBlob(null);
 
-    pdfStorageProvider
-      .loadPdfBlob(userId, activeDoc.storagePath)
+    const loadLocalPromise = hasLocalPath && activeDoc.storagePath
+      ? pdfStorageProvider.loadPdfBlob(userId, activeDoc.storagePath)
+      : Promise.resolve(null);
+
+    loadLocalPromise
       .then((blob) => {
         if (!active) return;
-        if (!blob) {
-          setLocalPdfState('missing_on_device');
-          setViewOriginalPdf(false);
+        if (blob) {
+          setLocalPdfBlob(blob);
+          setLocalPdfState('ready');
+          setViewOriginalPdf(true);
           return;
         }
-        setLocalPdfBlob(blob);
-        setLocalPdfState('ready');
-        setViewOriginalPdf(true);
+
+        // Not present in IndexedDB on this device
+        if (hasDriveFile) {
+          if (googleDrive.isConnected) {
+            void fetchAndCacheFromDrive(activeDoc, false);
+          } else {
+            setLocalPdfState('needs_drive_auth');
+            setViewOriginalPdf(false);
+          }
+          return;
+        }
+
+        setLocalPdfState('missing_on_device');
+        setViewOriginalPdf(false);
       })
       .catch((err) => {
         if (!active) return;
+        if (hasDriveFile) {
+          setLocalPdfState('needs_drive_auth');
+          setViewOriginalPdf(false);
+          return;
+        }
         setLocalPdfState('error');
         setViewOriginalPdf(false);
         setLocalPdfError(
@@ -354,7 +478,152 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
     return () => {
       active = false;
     };
-  }, [userId, activeDoc?.id, activeDoc?.storagePath]);
+  }, [
+    userId,
+    activeDoc?.id,
+    activeDoc?.storagePath,
+    activeDoc?.driveFileId,
+    googleDrive.isConnected,
+    fetchAndCacheFromDrive,
+  ]);
+
+  const handleSyncActivePdfToDrive = async () => {
+    if (!activeDoc || !localPdfBlob || !userId) return;
+    setDriveSyncing(true);
+    setDriveStatusError(null);
+    setDriveStatusNotice(null);
+    setDriveTransferProgress({
+      percent: 4,
+      loadedBytes: 0,
+      totalBytes: localPdfBlob.size,
+      stage: 'Uploading PDF to Google Drive...',
+    });
+
+    try {
+      const uploaded = await googleDrive.uploadPdfToDrive(localPdfBlob, activeDoc.filename, {
+        interactive: true,
+        description: `Lawyer Text Original PDF (${activeDoc.filename})`,
+        appProperties: {
+          lawyerTextDocId: activeDoc.id,
+          lawyerTextProjectId: projectId,
+          lawyerTextKind: 'original',
+        },
+        onProgress: (p) => setDriveTransferProgress(p),
+      });
+
+      onUpdateDocumentCloudMetadata?.(activeDoc.id, {
+        driveFileId: uploaded.id,
+        driveFolderId: uploaded.folderId,
+        fileSize: uploaded.size || localPdfBlob.size,
+        mimeType: 'application/pdf',
+        uploadedAt: uploaded.modifiedTime || new Date().toISOString(),
+        cloudSyncStatus: 'cloud_saved',
+      });
+      setDriveStatusNotice(
+        `Cloud Saved to Google Drive (${googleDrive.folderName} · ${activeDoc.filename}).`
+      );
+    } catch (err) {
+      setDriveStatusError(
+        err instanceof Error ? err.message : 'Unable to upload PDF to Google Drive.'
+      );
+    } finally {
+      setDriveSyncing(false);
+      setDriveTransferProgress(null);
+    }
+  };
+
+  const uploadEditedPdfVersionToDrive = async (
+    editedBlob: Blob,
+    baseEditedFilename: string,
+    interactive: boolean
+  ) => {
+    if (!activeDoc || !userId) return;
+    const nextVersion = (activeDoc.editedVersionCount ?? 0) + 1;
+    const cleanStem = activeDoc.filename.replace(/\.pdf$/i, '');
+    const versionFilename = `${cleanStem}_edited_v${nextVersion}.pdf`;
+
+    setDriveSyncing(true);
+    setDriveStatusError(null);
+    setDriveTransferProgress({
+      percent: 5,
+      loadedBytes: 0,
+      totalBytes: editedBlob.size,
+      stage: `Uploading edited version v${nextVersion} to Google Drive...`,
+    });
+
+    try {
+      const uploaded = await googleDrive.uploadPdfToDrive(editedBlob, versionFilename, {
+        interactive,
+        description: `Edited version v${nextVersion} of ${activeDoc.filename} (original preserved)`,
+        appProperties: {
+          lawyerTextDocId: activeDoc.id,
+          lawyerTextProjectId: projectId,
+          lawyerTextKind: 'edited_version',
+          lawyerTextVersion: String(nextVersion),
+          lawyerTextOriginalDriveFileId: activeDoc.driveFileId ?? '',
+        },
+        onProgress: (p) => setDriveTransferProgress(p),
+      });
+
+      onUpdateDocumentCloudMetadata?.(activeDoc.id, {
+        editedDriveFileId: uploaded.id,
+        editedFilename: uploaded.name || baseEditedFilename || versionFilename,
+        editedVersionCount: nextVersion,
+        editedUpdatedAt: uploaded.modifiedTime || new Date().toISOString(),
+        driveFolderId: activeDoc.driveFolderId || uploaded.folderId,
+      });
+
+      setDriveStatusNotice(
+        `Uploaded edited version v${nextVersion} (${versionFilename}) to Google Drive. Original PDF preserved unchanged.`
+      );
+    } catch (err) {
+      setDriveStatusError(
+        err instanceof Error
+          ? `Saved locally, but Google Drive version upload failed: ${err.message}`
+          : 'Saved locally, but unable to upload edited version to Google Drive.'
+      );
+    } finally {
+      setDriveSyncing(false);
+      setDriveTransferProgress(null);
+    }
+  };
+
+  const handleSavePdfEdits = async () => {
+    if (!localPdfBlob || !activeDoc) return;
+    const saved = await pdfEdit.saveChanges(localPdfBlob, activeDoc.filename);
+    if (!saved) return;
+
+    // If Google Drive is connected, automatically upload edited PDF as a separate version
+    if (googleDrive.isConnected) {
+      await uploadEditedPdfVersionToDrive(saved.blob, saved.filename, false);
+    }
+  };
+
+  const handleDownloadLatestEditedFromDrive = async () => {
+    if (!activeDoc?.editedDriveFileId) return;
+    setDownloadingEditedFromDrive(true);
+    setDriveStatusError(null);
+    try {
+      const blob = await googleDrive.downloadPdfFromDriveWithAuth(activeDoc.editedDriveFileId, {
+        interactive: true,
+        onProgress: (p) => setDriveTransferProgress(p),
+      });
+      const downloadName =
+        activeDoc.editedFilename ||
+        `${activeDoc.filename.replace(/\.pdf$/i, '')}_edited_v${activeDoc.editedVersionCount ?? 1}.pdf`;
+      triggerPdfBlobDownload(blob, downloadName);
+      setDriveStatusNotice(`Downloaded ${downloadName} from Google Drive.`);
+    } catch (err) {
+      setDriveStatusError(
+        err instanceof Error
+          ? err.message
+          : 'Unable to download edited version from Google Drive.'
+      );
+    } finally {
+      setDownloadingEditedFromDrive(false);
+      setDriveTransferProgress(null);
+    }
+  };
 
   const handleReattachLocalPdf = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -487,7 +756,7 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
             </button>
 
             <p className="font-mono text-mono-sm text-on-surface-variant/90 leading-relaxed">
-              PDF files are stored locally in this browser (IndexedDB) and do not automatically sync across devices. Your notes, canvas, and metadata sync with your account.
+              Connect Google Drive to store and sync your PDFs across devices, with automatic local browser caching (IndexedDB) for fast reopening.
             </p>
 
             {closedDocuments.length > 0 && (
@@ -1136,7 +1405,7 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
             onClick={() => setSearchOpen((prev) => !prev)}
           />
 
-          {localPdfState === 'loading' && (
+          {(localPdfState === 'loading' || localPdfState === 'downloading_drive') && (
             <span className="ml-1 inline-flex items-center gap-1 px-2 py-1 rounded bg-surface-container-low border border-outline-variant font-mono text-mono-sm text-on-surface-variant whitespace-nowrap">
               <span
                 className="material-symbols-outlined text-[14px] animate-spin"
@@ -1144,13 +1413,58 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
               >
                 progress_activity
               </span>
-              <span>Loading PDF...</span>
+              <span>
+                {localPdfState === 'downloading_drive'
+                  ? `Fetching Drive${
+                      driveTransferProgress ? ` ${driveTransferProgress.percent}%` : '...'
+                    }`
+                  : 'Loading PDF...'}
+              </span>
             </span>
           )}
 
           {localPdfState === 'ready' && localPdfBlob && (
             <>
               <div className="h-5 w-px bg-outline-variant mx-gutter-xs" />
+
+              {/* Cloud Saved / Sync to Google Drive Indicator */}
+              {activeDoc.driveFileId ? (
+                <span
+                  title={
+                    activeDoc.editedDriveFileId
+                      ? `Original & Edited v${activeDoc.editedVersionCount ?? 1} saved in Google Drive`
+                      : `Original PDF saved in Google Drive (${googleDrive.folderName})`
+                  }
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded bg-success-container/70 text-success font-label text-label-sm whitespace-nowrap"
+                >
+                  <span className="material-symbols-outlined text-[14px]" aria-hidden="true">
+                    cloud_done
+                  </span>
+                  <span className="hidden sm:inline">
+                    Cloud Saved{activeDoc.editedVersionCount ? ` · v${activeDoc.editedVersionCount}` : ''}
+                  </span>
+                </span>
+              ) : (
+                googleDrive.isConfigured && (
+                  <button
+                    type="button"
+                    disabled={driveSyncing}
+                    onClick={() => void handleSyncActivePdfToDrive()}
+                    title="Upload this local PDF to your Google Drive for cross-device access"
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded border border-outline-variant bg-surface-container-low text-primary hover:border-primary font-label text-label-sm cursor-pointer whitespace-nowrap disabled:opacity-50"
+                  >
+                    <span
+                      className={`material-symbols-outlined text-[14px] ${
+                        driveSyncing ? 'animate-spin' : ''
+                      }`}
+                      aria-hidden="true"
+                    >
+                      {driveSyncing ? 'progress_activity' : 'cloud_upload'}
+                    </span>
+                    <span>{driveSyncing ? 'Syncing...' : 'Sync to Drive'}</span>
+                  </button>
+                )
+              )}
 
               {/* Edit Mode Toggle */}
               <button
@@ -1182,19 +1496,31 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    if (localPdfBlob) {
+                    if (pdfEdit.edits.length > 0 && localPdfBlob) {
+                      void pdfEdit.downloadEditedPdf(localPdfBlob, activeDoc.filename);
+                    } else if (activeDoc.editedDriveFileId) {
+                      void handleDownloadLatestEditedFromDrive();
+                    } else if (localPdfBlob) {
                       void pdfEdit.downloadEditedPdf(localPdfBlob, activeDoc.filename);
                     }
                   }}
-                  disabled={pdfEdit.exportingPdf || pdfEdit.savingChanges}
+                  disabled={pdfEdit.exportingPdf || pdfEdit.savingChanges || downloadingEditedFromDrive}
                   title="Download complete PDF with all saved text edits (original PDF preserved)"
                   className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-primary text-on-primary hover:bg-primary-container font-label text-label-sm cursor-pointer whitespace-nowrap disabled:opacity-50"
                 >
                   <span className="material-symbols-outlined text-[15px]" aria-hidden="true">
-                    {pdfEdit.exportingPdf ? 'progress_activity' : 'download'}
+                    {pdfEdit.exportingPdf || downloadingEditedFromDrive
+                      ? 'progress_activity'
+                      : 'download'}
                   </span>
                   <span>
-                    {pdfEdit.exportingPdf ? 'Exporting...' : 'Download Edited PDF'}
+                    {pdfEdit.exportingPdf
+                      ? 'Exporting...'
+                      : downloadingEditedFromDrive
+                      ? 'Downloading...'
+                      : activeDoc.editedDriveFileId && pdfEdit.edits.length === 0
+                      ? `Download Edited v${activeDoc.editedVersionCount ?? 1}`
+                      : 'Download Edited PDF'}
                   </span>
                 </button>
               )}
@@ -1259,11 +1585,11 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
           editCount={pdfEdit.edits.length}
           hasUnsavedChanges={pdfEdit.hasUnsavedChanges}
           lastSavedAt={pdfEdit.lastSavedAt}
-          savingChanges={pdfEdit.savingChanges}
+          savingChanges={pdfEdit.savingChanges || driveSyncing}
           exportingPdf={pdfEdit.exportingPdf}
           exportProgress={pdfEdit.exportProgress}
           onSaveChanges={() => {
-            void pdfEdit.saveChanges(localPdfBlob, activeDoc.filename);
+            void handleSavePdfEdits();
           }}
           onDownloadEditedPdf={() => {
             void pdfEdit.downloadEditedPdf(localPdfBlob, activeDoc.filename);
@@ -1385,8 +1711,140 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
         </div>
       )}
 
-      {/* Local-Only Device Sync Notice when PDF binary is missing on this device */}
-      {localPdfState === 'missing_on_device' && activeDoc.storagePath && (
+      {/* Live Google Drive Upload / Download Progress Bar */}
+      {driveTransferProgress && (
+        <div className="bg-surface-container-lowest border-b border-accent-blue/30 px-gutter-md py-2 flex flex-col gap-1 shrink-0">
+          <div className="flex items-center justify-between gap-2 font-mono text-mono-sm text-primary">
+            <span className="inline-flex items-center gap-1.5 truncate">
+              <span className="material-symbols-outlined text-[15px] animate-spin" aria-hidden="true">
+                progress_activity
+              </span>
+              {driveTransferProgress.stage}
+            </span>
+            <span className="tabular-nums shrink-0">
+              {driveTransferProgress.percent}%
+              {driveTransferProgress.totalBytes > 0
+                ? ` (${formatBytes(driveTransferProgress.loadedBytes)} / ${formatBytes(
+                    driveTransferProgress.totalBytes
+                  )})`
+                : ''}
+            </span>
+          </div>
+          <div className="w-full h-1.5 rounded-full bg-surface-container overflow-hidden">
+            <div
+              className="h-full bg-accent-blue transition-all duration-150"
+              style={{ width: `${Math.max(4, driveTransferProgress.percent)}%` }}
+            />
+          </div>
+        </div>
+      )}
+
+      {/* Google Drive Sync Success Notice (+ Save Edited Version to Drive action when offline) */}
+      {(driveStatusNotice || (pdfEdit.hasSavedEditedBinary && !googleDrive.isConnected && googleDrive.isConfigured && editMode)) && (
+        <div
+          role="status"
+          className="bg-success-container/55 border-b border-success/30 px-gutter-md py-1.5 text-body-sm text-success flex flex-wrap items-center justify-between gap-2 shrink-0"
+        >
+          <span className="inline-flex items-center gap-1.5">
+            <span className="material-symbols-outlined text-[15px]" aria-hidden="true">
+              cloud_done
+            </span>
+            {driveStatusNotice ||
+              'Edited PDF saved locally. Connect Google Drive to upload this edited version to the cloud.'}
+          </span>
+          <div className="flex items-center gap-2 shrink-0">
+            {!googleDrive.isConnected && pdfEdit.hasSavedEditedBinary && localPdfBlob && (
+              <button
+                type="button"
+                disabled={driveSyncing}
+                onClick={async () => {
+                  const saved = await pdfEdit.saveChanges(localPdfBlob, activeDoc.filename);
+                  if (saved) {
+                    await uploadEditedPdfVersionToDrive(saved.blob, saved.filename, true);
+                  }
+                }}
+                className="px-2.5 py-0.5 rounded bg-primary text-on-primary font-label text-label-sm hover:bg-primary-container cursor-pointer disabled:opacity-50"
+              >
+                Upload Edited Version to Drive
+              </button>
+            )}
+            {driveStatusNotice && (
+              <button
+                type="button"
+                onClick={() => setDriveStatusNotice(null)}
+                aria-label="Dismiss Drive notice"
+                className="text-success hover:opacity-75 cursor-pointer"
+              >
+                <span className="material-symbols-outlined text-[16px]">close</span>
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Google Drive Sync Error + Retry */}
+      {driveStatusError && (
+        <div
+          role="alert"
+          className="bg-error-container/50 border-b border-error/30 px-gutter-md py-2 text-body-sm text-error flex flex-wrap items-center justify-between gap-2 shrink-0"
+        >
+          <span className="flex-1 min-w-[200px]">{driveStatusError}</span>
+          <div className="flex items-center gap-2 shrink-0">
+            {!activeDoc.driveFileId && localPdfBlob && (
+              <button
+                type="button"
+                disabled={driveSyncing}
+                onClick={() => void handleSyncActivePdfToDrive()}
+                className="px-2.5 py-1 rounded bg-primary text-on-primary font-label text-label-sm hover:bg-primary-container cursor-pointer"
+              >
+                Retry Drive Sync
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setDriveStatusError(null)}
+              aria-label="Dismiss Drive error"
+              className="text-error hover:opacity-75 cursor-pointer"
+            >
+              <span className="material-symbols-outlined text-[16px]">close</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Cross-Device Google Drive Fetch Banner when PDF is in Drive but not yet cached on this device */}
+      {localPdfState === 'needs_drive_auth' && activeDoc.driveFileId && (
+        <div className="bg-accent-blue-soft/75 border-b border-accent-blue/35 px-gutter-md py-2.5 flex flex-wrap items-center justify-between gap-2 shrink-0">
+          <div className="flex items-center gap-2 min-w-0 flex-1 text-on-surface text-body-sm">
+            <span
+              className="material-symbols-outlined text-[18px] text-accent-blue shrink-0"
+              aria-hidden="true"
+            >
+              add_to_drive
+            </span>
+            <span>
+              <strong>Stored in your Google Drive.</strong> Connect Google Drive to download{' '}
+              <span className="font-mono">{activeDoc.filename}</span>, open it in PDF.js, and cache
+              it locally on this device.
+            </span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={!googleDrive.isConfigured || googleDrive.status === 'connecting'}
+              onClick={() => void fetchAndCacheFromDrive(activeDoc, true)}
+              className="px-3 py-1 rounded bg-primary text-on-primary font-label text-label-sm hover:bg-primary-container cursor-pointer disabled:opacity-50"
+            >
+              {googleDrive.status === 'expired' || googleDrive.status === 'revoked'
+                ? 'Reconnect & Open PDF'
+                : 'Connect Drive & Open PDF'}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Local-Only Device Sync Notice when PDF binary is missing on this device and not in Drive */}
+      {localPdfState === 'missing_on_device' && activeDoc.storagePath && !activeDoc.driveFileId && (
         <div className="bg-warning-container/60 border-b border-warning/30 px-gutter-md py-2 flex flex-wrap items-center justify-between gap-2 shrink-0">
           <div className="flex items-center gap-2 min-w-0 flex-1 text-on-surface text-body-sm">
             <span
@@ -1396,7 +1854,9 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
               devices
             </span>
             <span>
-              <strong>Local PDF not on this device.</strong> Local PDFs do not automatically sync across devices; your metadata and notes remain synced.
+              <strong>Local PDF not on this device.</strong> This file was saved locally without
+              Google Drive sync; attach it here or upload with Google Drive connected to sync across
+              devices.
             </span>
           </div>
           <label className="px-2.5 py-1 rounded bg-surface-container-lowest border border-outline-variant font-label text-label-sm text-primary hover:bg-surface-container cursor-pointer shrink-0">
@@ -1418,14 +1878,25 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
           className="bg-error-container/50 border-b border-error/30 px-gutter-md py-2 text-body-sm text-error flex items-center justify-between gap-2 shrink-0"
         >
           <span>{localPdfError}</span>
-          <button
-            type="button"
-            onClick={() => setLocalPdfError(null)}
-            aria-label="Dismiss PDF storage error"
-            className="text-error hover:opacity-75 cursor-pointer"
-          >
-            <span className="material-symbols-outlined text-[16px]">close</span>
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            {activeDoc.driveFileId && (
+              <button
+                type="button"
+                onClick={() => void fetchAndCacheFromDrive(activeDoc, true)}
+                className="px-2.5 py-1 rounded bg-primary text-on-primary font-label text-label-sm hover:bg-primary-container cursor-pointer"
+              >
+                Retry
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setLocalPdfError(null)}
+              aria-label="Dismiss PDF storage error"
+              className="text-error hover:opacity-75 cursor-pointer"
+            >
+              <span className="material-symbols-outlined text-[16px]">close</span>
+            </button>
+          </div>
         </div>
       )}
 
