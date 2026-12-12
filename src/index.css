@@ -1,0 +1,208 @@
+@import "tailwindcss";
+
+@theme {
+  --color-primary: #002046;
+  --color-on-primary: #FFFFFF;
+  --color-primary-container: #1B365D;
+  --color-on-primary-container: #D6E3FF;
+  --color-secondary: #565F70;
+  --color-on-secondary: #FFFFFF;
+  --color-secondary-container: #D7E0F5;
+  --color-on-secondary-container: #131C2B;
+  --color-tertiary: #465F88;
+  --color-on-tertiary: #FFFFFF;
+  --color-tertiary-container: #ECF0FF;
+  --color-on-tertiary-container: #001B3D;
+  --color-accent-blue: #2563EB;
+  --color-accent-blue-soft: #EFF6FF;
+  --color-success: #15803D;
+  --color-on-success: #FFFFFF;
+  --color-success-container: #DCFCE7;
+  --color-warning: #B45309;
+  --color-on-warning: #FFFFFF;
+  --color-warning-container: #FEF3C7;
+  --color-error: #BA1A1A;
+  --color-on-error: #FFFFFF;
+  --color-error-container: #FFDAD6;
+  --color-on-error-container: #93000A;
+  --color-highlight-amber: #FEF3C7;
+  --color-highlight-blue: #DBEAFE;
+  --color-highlight-emerald: #D1FAE5;
+  --color-highlight-rose: #FFE4E6;
+  --color-background: #FAF9FD;
+  --color-on-background: #1A1B1E;
+  --color-surface: #FAF9FD;
+  --color-surface-dim: #DAD9DD;
+  --color-surface-bright: #FFFFFF;
+  --color-surface-container-lowest: #FFFFFF;
+  --color-surface-container-low: #F4F3F7;
+  --color-surface-container: #EFEDF1;
+  --color-surface-container-high: #E9E7EB;
+  --color-surface-container-highest: #E3E2E6;
+  --color-on-surface: #1A1B1E;
+  --color-surface-variant: #E0E2EC;
+  --color-on-surface-variant: #44474E;
+  --color-outline: #74777F;
+  --color-outline-variant: #C4C6CF;
+  --color-inverse-surface: #2F3033;
+  --color-inverse-on-surface: #F1F0F4;
+  --color-inverse-primary: #AEC7F7;
+
+  --font-display: "Cormorant Garamond", Georgia, serif;
+  --font-headline: "Cormorant Garamond", Georgia, serif;
+  --font-title: "Lato", system-ui, sans-serif;
+  --font-body: "Lato", system-ui, sans-serif;
+  --font-label: "Lato", system-ui, sans-serif;
+  --font-mono: "Spline Sans Mono", ui-monospace, monospace;
+
+  --radius-sm: 4px;
+  --radius-md: 10px;
+  --radius-lg: 12px;
+  --radius-xl: 16px;
+
+  --spacing-gutter-xs: 4px;
+  --spacing-gutter-sm: 8px;
+  --spacing-gutter-md: 16px;
+  --spacing-gutter-lg: 24px;
+  --spacing-gutter-xl: 32px;
+  --spacing-section: 40px;
+  --spacing-page-margin: 24px;
+}
+
+@layer base {
+  body {
+    background-color: var(--color-surface);
+    color: var(--color-on-surface);
+    font-family: var(--font-body);
+  }
+}
+
+.material-symbols-outlined {
+  display: inline-block;
+  width: 1em;
+  height: 1em;
+  line-height: 1 !important;
+  box-sizing: content-box;
+  overflow: hidden;
+  white-space: nowrap;
+  direction: ltr;
+  vertical-align: middle;
+  user-select: none;
+}
+
+.canvas-dot-grid {
+  background-image: radial-gradient(#C4C6CF 1px, transparent 1px);
+  background-size: 20px 20px;
+}
+
+/* Custom typography helper classes matching Stitch tokens */
+.text-display-lg {
+  font-size: 40px;
+  line-height: 46px;
+  letter-spacing: -0.5px;
+  font-weight: 700;
+}
+
+.text-headline-lg {
+  font-size: 32px;
+  line-height: 38px;
+  letter-spacing: -0.25px;
+  font-weight: 700;
+}
+
+.text-headline-md {
+  font-size: 24px;
+  line-height: 30px;
+  letter-spacing: 0px;
+  font-weight: 600;
+}
+
+.text-headline-sm {
+  font-size: 18px;
+  line-height: 24px;
+  letter-spacing: 0px;
+  font-weight: 700;
+}
+
+.text-title-md {
+  font-size: 16px;
+  line-height: 22px;
+  letter-spacing: 0px;
+  font-weight: 700;
+}
+
+.text-title-sm {
+  font-size: 14px;
+  line-height: 20px;
+  letter-spacing: 0px;
+  font-weight: 700;
+}
+
+.text-body-lg {
+  font-size: 16px;
+  line-height: 26px;
+  letter-spacing: 0px;
+  font-weight: 400;
+}
+
+.text-body-md {
+  font-size: 14px;
+  line-height: 21px;
+  letter-spacing: 0px;
+  font-weight: 400;
+}
+
+.text-body-sm {
+  font-size: 12px;
+  line-height: 18px;
+  letter-spacing: 0px;
+  font-weight: 400;
+}
+
+.text-label-lg {
+  font-size: 14px;
+  line-height: 20px;
+  letter-spacing: 0.1px;
+  font-weight: 600;
+}
+
+.text-label-md {
+  font-size: 12px;
+  line-height: 16px;
+  letter-spacing: 0.2px;
+  font-weight: 600;
+}
+
+.text-label-sm {
+  font-size: 11px;
+  line-height: 14px;
+  letter-spacing: 0.3px;
+  font-weight: 600;
+}
+
+.text-mono-md {
+  font-size: 12px;
+  line-height: 18px;
+  letter-spacing: 0px;
+  font-weight: 500;
+}
+
+.text-mono-sm {
+  font-size: 11px;
+  line-height: 16px;
+  letter-spacing: 0px;
+  font-weight: 500;
+}
+
+@keyframes pulse-highlight {
+  0%, 100% {
+    box-shadow: 0 0 0 0 rgba(37, 99, 235, 0);
+  }
+  50% {
+    box-shadow: 0 0 0 4px rgba(37, 99, 235, 0.28);
+  }
+}
+
+.animate-pulse-focus {
+  animation: pulse-highlight 0.9s ease-in-out 2;
+}

@@ -1,0 +1,456 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 0: Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Global Hardened Primitives
+    // -------------------------------------------------------------------------
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isOptionalValidId(id) {
+      return id is string && (id.size() == 0 || (id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$')));
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isProjectOwner(projectId) {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/projects/$(projectId))
+        && get(/databases/$(database)/documents/projects/$(projectId)).data.ownerId == request.auth.uid;
+    }
+
+    function isValidHighlightColor(c) {
+      return c is string && c in ['amber', 'blue', 'emerald', 'rose'];
+    }
+
+    function isValidBadgeTone(t) {
+      return t is string && t in ['blue', 'emerald', 'rose', 'amber', 'neutral'];
+    }
+
+    // -------------------------------------------------------------------------
+    // Entity Validation Blueprints (Anti-Update-Gap)
+    // -------------------------------------------------------------------------
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'photoUrl', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'photoUrl', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.uid == userId
+        && data.uid == request.auth.uid
+        && data.email is string && data.email.size() <= 320
+        && data.displayName is string && data.displayName.size() <= 120
+        && data.photoUrl is string && data.photoUrl.size() <= 1000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidProject(data) {
+      return data.keys().hasAll([
+          'ownerId', 'title', 'court', 'activeDocId',
+          'autoSave', 'showGridDots', 'defaultHighlightColor',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'title', 'court', 'activeDocId',
+          'autoSave', 'showGridDots', 'defaultHighlightColor',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
+        && data.court is string && data.court.size() <= 200
+        && isOptionalValidId(data.activeDocId)
+        && data.autoSave is bool
+        && data.showGridDots is bool
+        && isValidHighlightColor(data.defaultHighlightColor)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidProjectDocument(data, projectId) {
+      return data.keys().hasAll([
+          'ownerId', 'projectId', 'filename', 'icon', 'storagePath',
+          'totalPages', 'currentPage', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'projectId', 'filename', 'icon', 'storagePath',
+          'totalPages', 'currentPage', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && isValidId(data.projectId)
+        && data.projectId == projectId
+        && data.filename is string && data.filename.size() >= 1 && data.filename.size() <= 200
+        && data.icon is string && data.icon in ['picture_as_pdf', 'description', 'gavel']
+        && data.storagePath is string && data.storagePath.size() <= 500
+        && data.totalPages is int && data.totalPages >= 1 && data.totalPages <= 5000
+        && data.currentPage is int && data.currentPage >= 1 && data.currentPage <= data.totalPages
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAnnotation(data, projectId) {
+      return data.keys().hasAll([
+          'ownerId', 'projectId', 'documentId', 'pageNumber', 'paragraphId',
+          'startOffset', 'endOffset', 'style', 'color', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'projectId', 'documentId', 'pageNumber', 'paragraphId',
+          'startOffset', 'endOffset', 'style', 'color', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && isValidId(data.projectId)
+        && data.projectId == projectId
+        && isValidId(data.documentId)
+        && data.pageNumber is int && data.pageNumber >= 1 && data.pageNumber <= 5000
+        && isValidId(data.paragraphId)
+        && data.startOffset is int && data.startOffset >= 0 && data.startOffset <= 50000
+        && data.endOffset is int && data.endOffset >= data.startOffset && data.endOffset <= 50000
+        && data.style is string && data.style in ['highlight', 'underline', 'strikeout']
+        && isValidHighlightColor(data.color)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidNoteCard(data, projectId) {
+      return data.keys().hasAll([
+          'ownerId', 'projectId', 'cardType', 'posX', 'posY', 'width',
+          'badgeText', 'badgeTone', 'categoryLabel', 'title', 'body', 'bullets',
+          'footerMeta', 'sourceDocumentId', 'sourcePageNumber', 'sourceParagraphId',
+          'highlightedBorder', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'projectId', 'cardType', 'posX', 'posY', 'width',
+          'badgeText', 'badgeTone', 'categoryLabel', 'title', 'body', 'bullets',
+          'footerMeta', 'sourceDocumentId', 'sourcePageNumber', 'sourceParagraphId',
+          'highlightedBorder', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && isValidId(data.projectId)
+        && data.projectId == projectId
+        && data.cardType is string && data.cardType in ['excerpt', 'sticky', 'editable_note']
+        && data.posX is number && data.posX >= -10000 && data.posX <= 10000
+        && data.posY is number && data.posY >= -10000 && data.posY <= 10000
+        && data.width is number && data.width >= 160 && data.width <= 800
+        && data.badgeText is string && data.badgeText.size() <= 120
+        && isValidBadgeTone(data.badgeTone)
+        && data.categoryLabel is string && data.categoryLabel.size() <= 80
+        && data.title is string && data.title.size() <= 200
+        && data.body is string && data.body.size() <= 4000
+        && data.bullets is list && data.bullets.size() <= 25
+        && (data.bullets.size() == 0 || (data.bullets[0] is string && data.bullets[0].size() <= 500))
+        && data.footerMeta is string && data.footerMeta.size() <= 160
+        && isOptionalValidId(data.sourceDocumentId)
+        && data.sourcePageNumber is int && data.sourcePageNumber >= 0 && data.sourcePageNumber <= 5000
+        && isOptionalValidId(data.sourceParagraphId)
+        && data.highlightedBorder is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWorkspaceLink(data, projectId) {
+      return data.keys().hasAll([
+          'ownerId', 'projectId', 'fromCardId', 'toCardId', 'color', 'dashed',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'projectId', 'fromCardId', 'toCardId', 'color', 'dashed',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && isValidId(data.projectId)
+        && data.projectId == projectId
+        && isValidId(data.fromCardId)
+        && isValidId(data.toCardId)
+        && data.fromCardId != data.toCardId
+        && data.color is string && data.color in ['blue', 'neutral']
+        && data.dashed is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection: /users/{userId} (Private User PII — Strictly Owner Only)
+    // -------------------------------------------------------------------------
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+
+      allow create: if isSignedIn()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isSignedIn()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoUrl', 'email', 'updatedAt']);
+
+      allow delete: if isSignedIn()
+        && isValidId(userId)
+        && isOwner(userId);
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection: /projects/{projectId} (Legal Research Workspaces)
+    // -------------------------------------------------------------------------
+    match /projects/{projectId} {
+      allow get: if isSignedIn()
+        && isValidId(projectId)
+        && (
+          (resource == null && projectId == ('ws_' + request.auth.uid)) ||
+          (resource != null && existing().ownerId == request.auth.uid)
+        );
+
+      allow list: if isSignedIn()
+        && existing().ownerId == request.auth.uid;
+
+      allow create: if isSignedIn()
+        && isValidId(projectId)
+        && isValidProject(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isSignedIn()
+        && isValidId(projectId)
+        && isValidProject(incoming())
+        && existing().ownerId == request.auth.uid
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action: Rename or update matter court
+          incoming().diff(existing()).affectedKeys().hasOnly(['title', 'court', 'updatedAt']) ||
+          // Action: Switch active document tab
+          incoming().diff(existing()).affectedKeys().hasOnly(['activeDocId', 'updatedAt']) ||
+          // Action: Update workspace preferences
+          incoming().diff(existing()).affectedKeys().hasOnly(['autoSave', 'showGridDots', 'defaultHighlightColor', 'updatedAt'])
+        );
+
+      allow delete: if isSignedIn()
+        && isValidId(projectId)
+        && existing().ownerId == request.auth.uid;
+
+      // -----------------------------------------------------------------------
+      // Subcollection: /projects/{projectId}/documents/{documentId}
+      // -----------------------------------------------------------------------
+      match /documents/{documentId} {
+        allow get: if isSignedIn()
+          && isValidId(projectId)
+          && isValidId(documentId)
+          && isProjectOwner(projectId)
+          && (resource == null || existing().ownerId == request.auth.uid);
+
+        allow list: if isSignedIn()
+          && isValidId(projectId)
+          && existing().ownerId == request.auth.uid
+          && isProjectOwner(projectId);
+
+        allow create: if isSignedIn()
+          && isValidId(projectId)
+          && isValidId(documentId)
+          && isValidProjectDocument(incoming(), projectId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && isProjectOwner(projectId);
+
+        allow update: if isSignedIn()
+          && isValidId(projectId)
+          && isValidId(documentId)
+          && isValidProjectDocument(incoming(), projectId)
+          && existing().ownerId == request.auth.uid
+          && incoming().ownerId == existing().ownerId
+          && incoming().projectId == existing().projectId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && isProjectOwner(projectId)
+          && (
+            // Action: Update reading page
+            incoming().diff(existing()).affectedKeys().hasOnly(['currentPage', 'updatedAt']) ||
+            // Action: Update document metadata or storage attachment
+            incoming().diff(existing()).affectedKeys().hasOnly(['filename', 'icon', 'storagePath', 'totalPages', 'updatedAt'])
+          );
+
+        allow delete: if isSignedIn()
+          && isValidId(projectId)
+          && isValidId(documentId)
+          && existing().ownerId == request.auth.uid
+          && isProjectOwner(projectId);
+      }
+
+      // -----------------------------------------------------------------------
+      // Subcollection: /projects/{projectId}/annotations/{annotationId}
+      // -----------------------------------------------------------------------
+      match /annotations/{annotationId} {
+        allow get: if isSignedIn()
+          && isValidId(projectId)
+          && isValidId(annotationId)
+          && isProjectOwner(projectId)
+          && (resource == null || existing().ownerId == request.auth.uid);
+
+        allow list: if isSignedIn()
+          && isValidId(projectId)
+          && existing().ownerId == request.auth.uid
+          && isProjectOwner(projectId);
+
+        allow create: if isSignedIn()
+          && isValidId(projectId)
+          && isValidId(annotationId)
+          && isValidAnnotation(incoming(), projectId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && isProjectOwner(projectId)
+          && exists(/databases/$(database)/documents/projects/$(projectId)/documents/$(incoming().documentId));
+
+        allow update: if isSignedIn()
+          && isValidId(projectId)
+          && isValidId(annotationId)
+          && isValidAnnotation(incoming(), projectId)
+          && existing().ownerId == request.auth.uid
+          && incoming().ownerId == existing().ownerId
+          && incoming().projectId == existing().projectId
+          && incoming().documentId == existing().documentId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && isProjectOwner(projectId)
+          && incoming().diff(existing()).affectedKeys().hasOnly(['startOffset', 'endOffset', 'style', 'color', 'updatedAt']);
+
+        allow delete: if isSignedIn()
+          && isValidId(projectId)
+          && isValidId(annotationId)
+          && existing().ownerId == request.auth.uid
+          && isProjectOwner(projectId);
+      }
+
+      // -----------------------------------------------------------------------
+      // Subcollection: /projects/{projectId}/notes/{noteId}
+      // -----------------------------------------------------------------------
+      match /notes/{noteId} {
+        allow get: if isSignedIn()
+          && isValidId(projectId)
+          && isValidId(noteId)
+          && isProjectOwner(projectId)
+          && (resource == null || existing().ownerId == request.auth.uid);
+
+        allow list: if isSignedIn()
+          && isValidId(projectId)
+          && existing().ownerId == request.auth.uid
+          && isProjectOwner(projectId);
+
+        allow create: if isSignedIn()
+          && isValidId(projectId)
+          && isValidId(noteId)
+          && isValidNoteCard(incoming(), projectId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && isProjectOwner(projectId);
+
+        allow update: if isSignedIn()
+          && isValidId(projectId)
+          && isValidId(noteId)
+          && isValidNoteCard(incoming(), projectId)
+          && existing().ownerId == request.auth.uid
+          && incoming().ownerId == existing().ownerId
+          && incoming().projectId == existing().projectId
+          && incoming().cardType == existing().cardType
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && isProjectOwner(projectId)
+          && (
+            // Action: Reposition or resize card on canvas
+            incoming().diff(existing()).affectedKeys().hasOnly(['posX', 'posY', 'width', 'updatedAt']) ||
+            // Action: Edit card text, badge, bullets, or border emphasis
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'badgeText', 'badgeTone', 'categoryLabel', 'title', 'body',
+              'bullets', 'footerMeta', 'highlightedBorder', 'updatedAt'
+            ])
+          );
+
+        allow delete: if isSignedIn()
+          && isValidId(projectId)
+          && isValidId(noteId)
+          && existing().ownerId == request.auth.uid
+          && isProjectOwner(projectId);
+      }
+
+      // -----------------------------------------------------------------------
+      // Subcollection: /projects/{projectId}/links/{linkId}
+      // -----------------------------------------------------------------------
+      match /links/{linkId} {
+        allow get: if isSignedIn()
+          && isValidId(projectId)
+          && isValidId(linkId)
+          && isProjectOwner(projectId)
+          && (resource == null || existing().ownerId == request.auth.uid);
+
+        allow list: if isSignedIn()
+          && isValidId(projectId)
+          && existing().ownerId == request.auth.uid
+          && isProjectOwner(projectId);
+
+        allow create: if isSignedIn()
+          && isValidId(projectId)
+          && isValidId(linkId)
+          && isValidWorkspaceLink(incoming(), projectId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && isProjectOwner(projectId)
+          && exists(/databases/$(database)/documents/projects/$(projectId)/notes/$(incoming().fromCardId))
+          && exists(/databases/$(database)/documents/projects/$(projectId)/notes/$(incoming().toCardId));
+
+        allow update: if isSignedIn()
+          && isValidId(projectId)
+          && isValidId(linkId)
+          && isValidWorkspaceLink(incoming(), projectId)
+          && existing().ownerId == request.auth.uid
+          && incoming().ownerId == existing().ownerId
+          && incoming().projectId == existing().projectId
+          && incoming().fromCardId == existing().fromCardId
+          && incoming().toCardId == existing().toCardId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && isProjectOwner(projectId)
+          && incoming().diff(existing()).affectedKeys().hasOnly(['color', 'dashed', 'updatedAt']);
+
+        allow delete: if isSignedIn()
+          && isValidId(projectId)
+          && isValidId(linkId)
+          && existing().ownerId == request.auth.uid
+          && isProjectOwner(projectId);
+      }
+    }
+  }
+}

@@ -1,0 +1,470 @@
+<!DOCTYPE html><html lang="en"><head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Project Workspace — Lawyer Text</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config" data-stitch-original-src="d963056106982d79===../../tailwind.config.js">/** @type {import('tailwindcss').Config} */
+globalThis.tailwind = globalThis.tailwind || {};
+globalThis.tailwind.config = {
+  darkMode: 'class',
+  theme: {
+    extend: {
+      colors: {
+        'primary': '#002046',
+        'on-primary': '#FFFFFF',
+        'primary-container': '#1B365D',
+        'on-primary-container': '#D6E3FF',
+        'secondary': '#565F70',
+        'on-secondary': '#FFFFFF',
+        'secondary-container': '#D7E0F5',
+        'on-secondary-container': '#131C2B',
+        'tertiary': '#465F88',
+        'on-tertiary': '#FFFFFF',
+        'tertiary-container': '#ECF0FF',
+        'on-tertiary-container': '#001B3D',
+        'accent-blue': '#2563EB',
+        'accent-blue-soft': '#EFF6FF',
+        'success': '#15803D',
+        'on-success': '#FFFFFF',
+        'success-container': '#DCFCE7',
+        'warning': '#B45309',
+        'on-warning': '#FFFFFF',
+        'warning-container': '#FEF3C7',
+        'error': '#BA1A1A',
+        'on-error': '#FFFFFF',
+        'error-container': '#FFDAD6',
+        'on-error-container': '#93000A',
+        'highlight-amber': '#FEF3C7',
+        'highlight-blue': '#DBEAFE',
+        'highlight-emerald': '#D1FAE5',
+        'highlight-rose': '#FFE4E6',
+        'background': '#FAF9FD',
+        'on-background': '#1A1B1E',
+        'surface': '#FAF9FD',
+        'surface-dim': '#DAD9DD',
+        'surface-bright': '#FFFFFF',
+        'surface-container-lowest': '#FFFFFF',
+        'surface-container-low': '#F4F3F7',
+        'surface-container': '#EFEDF1',
+        'surface-container-high': '#E9E7EB',
+        'surface-container-highest': '#E3E2E6',
+        'on-surface': '#1A1B1E',
+        'surface-variant': '#E0E2EC',
+        'on-surface-variant': '#44474E',
+        'outline': '#74777F',
+        'outline-variant': '#C4C6CF',
+        'inverse-surface': '#2F3033',
+        'inverse-on-surface': '#F1F0F4',
+        'inverse-primary': '#AEC7F7',
+        'shadow': '#000000',
+        'scrim': '#000000',
+      },
+      borderRadius: {
+        'sm': '4px',
+        'DEFAULT': '8px',
+        'md': '10px',
+        'lg': '12px',
+        'xl': '16px',
+        'full': '9999px',
+      },
+      spacing: {
+        'gutter-xs': '4px',
+        'gutter-sm': '8px',
+        'gutter-md': '16px',
+        'gutter-lg': '24px',
+        'gutter-xl': '32px',
+        'section': '40px',
+        'page-margin': '24px',
+      },
+      fontFamily: {
+        'display': ['"Cormorant Garamond"', 'sans-serif'],
+        'headline': ['"Cormorant Garamond"', 'sans-serif'],
+        'title': ['"Lato"', 'sans-serif'],
+        'body': ['"Lato"', 'sans-serif'],
+        'label': ['"Lato"', 'sans-serif'],
+        'mono': ['"Spline Sans Mono"', 'monospace'],
+      },
+      fontSize: {
+        'display-lg': ['40px', { lineHeight: '46px', letterSpacing: '-0.5px', fontWeight: '700' }],
+        'display-lg-mobile': ['30px', { lineHeight: '36px', letterSpacing: '-0.25px', fontWeight: '700' }],
+        'headline-lg': ['32px', { lineHeight: '38px', letterSpacing: '-0.25px', fontWeight: '700' }],
+        'headline-md': ['24px', { lineHeight: '30px', letterSpacing: '0px', fontWeight: '600' }],
+        'headline-sm': ['18px', { lineHeight: '24px', letterSpacing: '0px', fontWeight: '700' }],
+        'title-md': ['16px', { lineHeight: '22px', letterSpacing: '0px', fontWeight: '700' }],
+        'title-sm': ['14px', { lineHeight: '20px', letterSpacing: '0px', fontWeight: '700' }],
+        'body-lg': ['16px', { lineHeight: '26px', letterSpacing: '0px', fontWeight: '400' }],
+        'body-md': ['14px', { lineHeight: '21px', letterSpacing: '0px', fontWeight: '400' }],
+        'body-sm': ['12px', { lineHeight: '18px', letterSpacing: '0px', fontWeight: '400' }],
+        'label-lg': ['14px', { lineHeight: '20px', letterSpacing: '0.1px', fontWeight: '600' }],
+        'label-md': ['12px', { lineHeight: '16px', letterSpacing: '0.2px', fontWeight: '600' }],
+        'label-sm': ['11px', { lineHeight: '14px', letterSpacing: '0.3px', fontWeight: '600' }],
+        'mono-md': ['12px', { lineHeight: '18px', letterSpacing: '0px', fontWeight: '500' }],
+        'mono-sm': ['11px', { lineHeight: '16px', letterSpacing: '0px', fontWeight: '500' }],
+      },
+      transitionDuration: {
+        'state-change': '100ms',
+        'surface-enter': '200ms',
+        'surface-exit': '150ms',
+      },
+      transitionDelay: {
+        'state-change': '0ms',
+        'surface-enter': '0ms',
+        'surface-exit': '0ms',
+      },
+      transitionTimingFunction: {
+        'state-change': 'ease-out',
+        'surface-enter': 'cubic-bezier(0.2, 0, 0, 1)',
+        'surface-exit': 'cubic-bezier(0.3, 0, 1, 1)',
+      },
+    },
+  },
+};
+if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
+</script>
+  <link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@600;700&amp;family=Lato:wght@400;600;700&amp;family=Spline+Sans+Mono:wght@500&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=block" rel="stylesheet">
+  <style>
+    .material-symbols-outlined { display: inline-block; width: 1em; height: 1em; line-height: 1 !important; box-sizing: content-box; overflow: hidden; white-space: nowrap; direction: ltr; vertical-align: middle; }
+    [hidden] { display: none !important; }
+    .canvas-dot-grid {
+      background-image: radial-gradient(#C4C6CF 1px, transparent 1px);
+      background-size: 20px 20px;
+    }
+  </style>
+</head>
+<body class="bg-surface text-on-surface font-body antialiased">
+
+  <div class="min-h-screen flex flex-col bg-surface">
+
+    <!-- TOP TOOLBAR -->
+    <header class="bg-surface-container-lowest border-b border-outline-variant px-gutter-md py-gutter-sm flex items-center justify-between gap-gutter-md z-20">
+      <!-- Left: Brand + Matter Name + Save Status -->
+      <div class="flex items-center gap-gutter-md min-w-0">
+        <a href="#dashboard" class="inline-flex items-center gap-gutter-sm px-gutter-sm py-gutter-xs rounded hover:bg-surface-container-low transition-colors duration-state-change" aria-label="Back to Dashboard">
+          <div class="w-8 h-8 rounded bg-primary text-on-primary flex items-center justify-center shrink-0">
+            <span class="material-symbols-outlined text-[18px]" aria-hidden="true">balance</span>
+          </div>
+          <div class="hidden xl:flex flex-col">
+            <span class="font-headline text-title-md text-primary leading-none" data-design-text-token="title-md">Lawyer Text</span>
+          </div>
+        </a>
+
+        <div class="h-5 w-px bg-outline-variant shrink-0"></div>
+
+        <div class="flex items-center gap-gutter-sm min-w-0">
+          <h1 class="font-title text-title-md text-on-surface truncate" data-design-text-token="title-md">
+            WP (C) 1042/2024 — Privacy &amp; Sec. 69A IT Act Challenge
+          </h1>
+          <span class="inline-flex items-center gap-gutter-xs px-gutter-sm py-gutter-xs rounded-full bg-success-container text-success shrink-0">
+            <span class="material-symbols-outlined text-[14px]" style="font-variation-settings: &#39;FILL&#39; 1;" aria-hidden="true">check_circle</span>
+            <span class="font-label text-label-sm" data-design-text-token="label-sm">Saved</span>
+          </span>
+        </div>
+      </div>
+
+      <!-- Center/Right: Undo/Redo, Share, Export, Settings -->
+      <div class="flex items-center gap-gutter-sm shrink-0">
+        <div class="flex items-center gap-gutter-xs bg-surface-container-low p-gutter-xs rounded border border-outline-variant">
+          <button data-component-id="button-icon" data-component-type="button" data-component-variant="icon" type="button" aria-label="Undo" class="inline-flex items-center justify-center w-9 h-9 rounded-sm text-on-surface-variant hover:bg-surface-container-lowest hover:text-primary transition-colors duration-state-change cursor-pointer">
+            <span class="material-symbols-outlined text-[18px]">undo</span>
+          </button>
+          <button data-component-id="button-icon" data-component-type="button" data-component-variant="icon" type="button" aria-label="Redo" class="inline-flex items-center justify-center w-9 h-9 rounded-sm text-on-surface-variant hover:bg-surface-container-lowest hover:text-primary transition-colors duration-state-change cursor-pointer">
+            <span class="material-symbols-outlined text-[18px]">redo</span>
+          </button>
+        </div>
+
+        <button data-component-id="button-with-icon-secondary" data-component-type="button" data-component-variant="with-icon" type="button" class="inline-flex items-center justify-center gap-gutter-xs px-gutter-md py-gutter-xs rounded bg-surface-container-lowest text-primary border border-outline-variant hover:bg-surface-container-low transition-colors duration-state-change cursor-pointer">
+          <span class="material-symbols-outlined text-[16px]" aria-hidden="true">share</span>
+          <span class="font-label text-label-md" data-design-text-token="label-md">Share</span>
+        </button>
+
+        <button data-component-id="button-with-icon" data-component-type="button" data-component-variant="with-icon" type="button" class="inline-flex items-center justify-center gap-gutter-xs px-gutter-md py-gutter-xs rounded bg-primary text-on-primary hover:bg-primary-container transition-colors duration-state-change cursor-pointer">
+          <span class="material-symbols-outlined text-[16px]" aria-hidden="true">ios_share</span>
+          <span class="font-label text-label-md" data-design-text-token="label-md">Export</span>
+        </button>
+
+        <button data-component-id="button-icon" data-component-type="button" data-component-variant="icon" type="button" aria-label="Workspace settings" class="inline-flex items-center justify-center w-9 h-9 rounded bg-surface-container-lowest text-on-surface-variant border border-outline-variant hover:bg-surface-container-low hover:text-primary transition-colors duration-state-change cursor-pointer">
+          <span class="material-symbols-outlined text-[18px]">settings</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- SPLIT-SCREEN WORKSPACE -->
+    <main class="flex-1 grid grid-cols-12 min-h-0">
+
+      <!-- LEFT PANEL: PDF READER (6 cols) -->
+      <section aria-label="PDF Document Reader" class="col-span-6 flex flex-col border-r border-outline-variant bg-surface-container-low">
+
+        <!-- Document Tabs -->
+        <div class="bg-surface-container border-b border-outline-variant px-gutter-md pt-gutter-sm flex items-center justify-between gap-gutter-sm">
+          <div data-component-id="tabs-with-icon" data-component-type="tabs" data-component-variant="with-icon" class="flex items-center gap-gutter-xs overflow-x-auto" role="tablist" aria-label="Open PDF documents">
+            <button role="tab" aria-selected="true" tabindex="0" type="button" class="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-sm rounded-t bg-surface-container-lowest text-primary border-t border-l border-r border-outline-variant font-label cursor-pointer shrink-0">
+              <span class="material-symbols-outlined text-[16px] text-accent-blue" aria-hidden="true">picture_as_pdf</span>
+              <span class="font-label text-label-md" data-design-text-token="label-md">Puttaswamy_2017_10SCC1.pdf</span>
+            </button>
+            <button role="tab" aria-selected="false" tabindex="-1" type="button" class="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-sm rounded-t text-on-surface-variant hover:text-on-surface hover:bg-surface-container-high font-label cursor-pointer shrink-0">
+              <span class="material-symbols-outlined text-[16px]" aria-hidden="true">description</span>
+              <span class="font-label text-label-md" data-design-text-token="label-md">ShreyaSinghal_2015_SC.pdf</span>
+            </button>
+            <button role="tab" aria-selected="false" tabindex="-1" type="button" class="inline-flex items-center gap-gutter-xs px-gutter-md py-gutter-sm rounded-t text-on-surface-variant hover:text-on-surface hover:bg-surface-container-high font-label cursor-pointer shrink-0">
+              <span class="material-symbols-outlined text-[16px]" aria-hidden="true">gavel</span>
+              <span class="font-label text-label-md" data-design-text-token="label-md">IT_Act_2000.pdf</span>
+            </button>
+          </div>
+          <button type="button" aria-label="Open another PDF" class="inline-flex items-center justify-center w-7 h-7 rounded text-on-surface-variant hover:bg-surface-container-high hover:text-primary mb-gutter-xs shrink-0 cursor-pointer">
+            <span class="material-symbols-outlined text-[18px]">add</span>
+          </button>
+        </div>
+
+        <!-- PDF Controls & Annotation Toolbar -->
+        <div class="bg-surface-container-lowest border-b border-outline-variant px-gutter-md py-gutter-sm flex flex-wrap items-center justify-between gap-gutter-sm">
+          <!-- Page Nav & Zoom -->
+          <div class="flex items-center gap-gutter-sm">
+            <div class="flex items-center gap-gutter-xs bg-surface-container-low px-gutter-sm py-gutter-xs rounded border border-outline-variant">
+              <button type="button" aria-label="Previous page" class="text-on-surface-variant hover:text-primary cursor-pointer">
+                <span class="material-symbols-outlined text-[16px]">chevron_left</span>
+              </button>
+              <span class="font-mono text-mono-sm text-on-surface tabular-nums" data-design-text-token="mono-sm">p. 48 / 547</span>
+              <button type="button" aria-label="Next page" class="text-on-surface-variant hover:text-primary cursor-pointer">
+                <span class="material-symbols-outlined text-[16px]">chevron_right</span>
+              </button>
+            </div>
+
+            <div class="flex items-center gap-gutter-xs bg-surface-container-low px-gutter-sm py-gutter-xs rounded border border-outline-variant">
+              <button type="button" aria-label="Zoom out" class="text-on-surface-variant hover:text-primary cursor-pointer">
+                <span class="material-symbols-outlined text-[16px]">zoom_out</span>
+              </button>
+              <span class="font-mono text-mono-sm text-on-surface tabular-nums" data-design-text-token="mono-sm">115%</span>
+              <button type="button" aria-label="Zoom in" class="text-on-surface-variant hover:text-primary cursor-pointer">
+                <span class="material-symbols-outlined text-[16px]">zoom_in</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- Annotation Tools -->
+          <div class="flex items-center gap-gutter-xs">
+            <button type="button" aria-label="Select text" title="Select text" class="inline-flex items-center justify-center w-8 h-8 rounded text-on-surface-variant hover:bg-surface-container-low hover:text-primary cursor-pointer">
+              <span class="material-symbols-outlined text-[18px]">text_select_start</span>
+            </button>
+            <button data-component-id="button-icon-active" data-component-type="button" data-component-variant="icon" type="button" aria-label="Highlight text" aria-pressed="true" class="inline-flex items-center justify-center w-8 h-8 rounded bg-accent-blue-soft text-accent-blue border border-accent-blue cursor-pointer">
+              <span class="material-symbols-outlined text-[18px]">ink_highlighter</span>
+            </button>
+            <button type="button" aria-label="Underline text" title="Underline" class="inline-flex items-center justify-center w-8 h-8 rounded text-on-surface-variant hover:bg-surface-container-low hover:text-primary cursor-pointer">
+              <span class="material-symbols-outlined text-[18px]">format_underlined</span>
+            </button>
+            <button type="button" aria-label="Strikeout text" title="Strikeout" class="inline-flex items-center justify-center w-8 h-8 rounded text-on-surface-variant hover:bg-surface-container-low hover:text-primary cursor-pointer">
+              <span class="material-symbols-outlined text-[18px]">strikethrough_s</span>
+            </button>
+            <button type="button" aria-label="Freehand draw" title="Draw" class="inline-flex items-center justify-center w-8 h-8 rounded text-on-surface-variant hover:bg-surface-container-low hover:text-primary cursor-pointer">
+              <span class="material-symbols-outlined text-[18px]">draw</span>
+            </button>
+            <div class="h-5 w-px bg-outline-variant mx-gutter-xs"></div>
+            <button type="button" aria-label="Bookmark paragraph" title="Bookmark" class="inline-flex items-center justify-center w-8 h-8 rounded text-primary hover:bg-surface-container-low cursor-pointer">
+              <span class="material-symbols-outlined text-[18px]" style="font-variation-settings: &#39;FILL&#39; 1;">bookmark</span>
+            </button>
+            <button type="button" aria-label="Search within PDF" title="Search in PDF" class="inline-flex items-center justify-center w-8 h-8 rounded text-on-surface-variant hover:bg-surface-container-low hover:text-primary cursor-pointer">
+              <span class="material-symbols-outlined text-[18px]">search</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- PDF Document Viewport -->
+        <div class="flex-1 p-gutter-lg overflow-y-auto flex justify-center">
+          <article class="w-full max-w-2xl bg-surface-container-lowest border border-outline-variant rounded-sm p-gutter-xl shadow-[0_2px_10px_rgba(0,32,70,0.05)] flex flex-col gap-gutter-md">
+            <!-- Court Header -->
+            <header class="border-b border-outline-variant pb-gutter-md text-center flex flex-col gap-gutter-xs">
+              <span class="font-mono text-mono-sm text-on-surface-variant tracking-wider uppercase" data-design-text-token="mono-sm">
+                IN THE SUPREME COURT OF INDIA • CIVIL ORIGINAL JURISDICTION
+              </span>
+              <h2 class="font-headline text-headline-md text-primary text-balance" data-design-text-token="headline-md">
+                Justice K.S. Puttaswamy (Retd.) &amp; Anr. v. Union of India &amp; Ors.
+              </h2>
+              <span class="font-mono text-mono-sm text-on-surface-variant tabular-nums" data-design-text-token="mono-sm">
+                Writ Petition (Civil) No. 494 of 2012 • (2017) 10 SCC 1 • 24 Aug 2017
+              </span>
+            </header>
+
+            <!-- Judgment Paragraphs -->
+            <div class="flex flex-col gap-gutter-md font-body text-body-md text-on-surface leading-relaxed">
+              <p class="text-pretty" data-design-text-token="body-md">
+                <span class="font-mono text-mono-sm text-on-surface-variant mr-gutter-sm tabular-nums">141.</span>
+                The constitutional guarantee of liberty is not confined to mere freedom from physical restraint. Over five decades of constitutional interpretation, this Court has infused substantive due process into the reading of
+                <span class="underline decoration-accent-blue decoration-2 underline-offset-4 font-semibold text-primary">Article 21 of the Constitution</span>,
+                recognising that dignity and autonomy form the bedrock of fundamental freedoms.
+              </p>
+
+              <!-- Highlighted + Bookmarked + Linked Paragraph -->
+              <div class="relative pl-gutter-md border-l-2 border-accent-blue bg-accent-blue-soft/30 py-gutter-sm pr-gutter-sm rounded-r">
+                <div class="flex items-center justify-between mb-gutter-xs">
+                  <span class="inline-flex items-center gap-gutter-xs font-mono text-mono-sm text-accent-blue tabular-nums" data-design-text-token="mono-sm">
+                    <span class="material-symbols-outlined text-[14px]" style="font-variation-settings: &#39;FILL&#39; 1;" aria-hidden="true">bookmark</span>
+                    Para 142 • Linked to Workspace
+                  </span>
+                  <span class="font-label text-label-sm text-primary bg-surface-container-lowest border border-outline-variant px-gutter-sm py-0.5 rounded-sm" data-design-text-token="label-sm">
+                    Excerpt #1 →
+                  </span>
+                </div>
+                <p class="text-pretty" data-design-text-token="body-md">
+                  <span class="font-mono text-mono-sm text-on-surface-variant mr-gutter-sm tabular-nums">142.</span>
+                  <mark class="bg-highlight-amber text-on-surface px-1 py-0.5 rounded-sm">Privacy is a constitutionally protected right which emerges primarily from the guarantee of life and personal liberty in Article 21 of the Constitution. Elements of privacy also arise in varying contexts from the other facets of freedom and dignity recognised and guaranteed by the fundamental rights contained in Part III.</mark>
+                </p>
+              </div>
+
+              <p class="text-pretty" data-design-text-token="body-md">
+                <span class="font-mono text-mono-sm text-on-surface-variant mr-gutter-sm tabular-nums">143.</span>
+                Accordingly, the earlier observations in
+                <span class="line-through decoration-error decoration-2 text-on-surface-variant">M.P. Sharma v. Satish Chandra, AIR 1954 SC 300</span>
+                and <span class="underline decoration-accent-blue decoration-2 underline-offset-4">Kharak Singh v. State of U.P., AIR 1963 SC 1295</span>,
+                to the extent that they hold that the Constitution does not guarantee a right to privacy as a fundamental right, stand expressly overruled by this Nine-Judge Bench.
+              </p>
+
+              <p class="text-pretty text-on-surface-variant" data-design-text-token="body-md">
+                <span class="font-mono text-mono-sm text-on-surface-variant mr-gutter-sm tabular-nums">144.</span>
+                Any state action that seeks to curtail or regulate informational privacy must satisfy the three-fold constitutional threshold: legality (existence of a valid law), legitimate state aim, and proportionality between the object and the means adopted.
+              </p>
+            </div>
+          </article>
+        </div>
+      </section>
+
+      <!-- RIGHT PANEL: INFINITE WORKSPACE (6 cols) -->
+      <section aria-label="Infinite Research Workspace" class="col-span-6 relative flex flex-col bg-surface-container-low canvas-dot-grid overflow-hidden">
+
+        <!-- Workspace Sub-Header Controls -->
+        <div class="bg-surface-container-lowest/95 border-b border-outline-variant px-gutter-md py-gutter-sm flex items-center justify-between gap-gutter-sm z-10">
+          <div class="flex items-center gap-gutter-sm">
+            <span class="font-title text-title-sm text-primary" data-design-text-token="title-sm">Research Canvas</span>
+            <span class="font-mono text-mono-sm text-on-surface-variant bg-surface-container-low px-gutter-sm py-0.5 rounded-sm tabular-nums" data-design-text-token="mono-sm">5 Cards • 3 Links</span>
+          </div>
+
+          <div class="flex items-center gap-gutter-xs">
+            <button data-component-id="button-with-icon-secondary" data-component-type="button" data-component-variant="with-icon" type="button" class="inline-flex items-center justify-center gap-gutter-xs px-gutter-md py-gutter-xs rounded bg-primary text-on-primary hover:bg-primary-container transition-colors duration-state-change cursor-pointer">
+              <span class="material-symbols-outlined text-[16px]" aria-hidden="true">note_add</span>
+              <span class="font-label text-label-md" data-design-text-token="label-md">Add Note</span>
+            </button>
+
+            <button type="button" aria-label="Connect cards" title="Draw connector" class="inline-flex items-center justify-center w-8 h-8 rounded bg-surface-container-lowest text-on-surface-variant border border-outline-variant hover:text-primary cursor-pointer">
+              <span class="material-symbols-outlined text-[18px]">conversion_path</span>
+            </button>
+
+            <button type="button" aria-label="Pan canvas" title="Pan tool" class="inline-flex items-center justify-center w-8 h-8 rounded bg-surface-container-lowest text-on-surface-variant border border-outline-variant hover:text-primary cursor-pointer">
+              <span class="material-symbols-outlined text-[18px]">pan_tool</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Infinite Canvas Area with SVG Connectors & Draggable Cards -->
+        <div class="flex-1 relative p-gutter-lg overflow-hidden">
+
+          <!-- SVG Connectors Layer -->
+          <svg class="absolute inset-0 w-full h-full pointer-events-none" viewBox="0 0 640 780" fill="none" aria-hidden="true">
+            <!-- Connector from Excerpt 1 to Proportionality Card -->
+            <path d="M 290 155 C 330 155, 320 265, 360 265" stroke="#2563EB" stroke-width="2" stroke-dasharray="4 3"></path>
+            <circle cx="290" cy="155" r="4" fill="#2563EB"></circle>
+            <circle cx="360" cy="265" r="4" fill="#2563EB"></circle>
+
+            <!-- Connector from Excerpt 1 to Overruled Card -->
+            <path d="M 160 215 C 160 270, 160 290, 160 330" stroke="#74777F" stroke-width="1.5"></path>
+            <circle cx="160" cy="215" r="3.5" fill="#74777F"></circle>
+            <circle cx="160" cy="330" r="3.5" fill="#74777F"></circle>
+
+            <!-- Connector from Proportionality Card to Draft Skeleton -->
+            <path d="M 460 395 C 460 440, 380 460, 380 500" stroke="#2563EB" stroke-width="2"></path>
+            <circle cx="460" cy="395" r="4" fill="#2563EB"></circle>
+            <circle cx="380" cy="500" r="4" fill="#2563EB"></circle>
+          </svg>
+
+          <!-- Card 1: Extracted Text Card (Blue Tag) -->
+          <article data-component-id="card-elevated" data-component-type="card" data-component-variant="elevated" class="absolute top-6 left-6 w-72 bg-surface-container-lowest border border-accent-blue rounded-lg p-gutter-md shadow-[0_4px_16px_rgba(0,32,70,0.08)] flex flex-col gap-gutter-sm">
+            <header class="flex items-center justify-between gap-gutter-sm">
+              <span class="font-mono text-mono-sm text-accent-blue bg-accent-blue-soft px-gutter-sm py-0.5 rounded-sm tabular-nums" data-design-text-token="mono-sm">Para 142 • p. 48</span>
+              <span class="font-label text-label-sm text-primary" data-design-text-token="label-sm">Article 21</span>
+            </header>
+            <p class="font-body text-body-sm text-on-surface text-pretty" data-design-text-token="body-sm">
+              &#34;Privacy is a constitutionally protected right which emerges primarily from the guarantee of life and personal liberty in Article 21...&#34;
+            </p>
+            <footer class="flex items-center justify-between pt-gutter-xs border-t border-surface-container">
+              <span class="font-mono text-mono-sm text-on-surface-variant" data-design-text-token="mono-sm">Puttaswamy (2017)</span>
+              <button type="button" class="inline-flex items-center gap-1 font-label text-label-sm text-accent-blue hover:underline cursor-pointer">
+                <span>Jump to p. 48</span>
+                <span class="material-symbols-outlined text-[13px]" aria-hidden="true">open_in_new</span>
+              </button>
+            </footer>
+          </article>
+
+          <!-- Card 2: Extracted Text Card (Emerald Tag - Proportionality) -->
+          <article data-component-id="card-elevated" data-component-type="card" data-component-variant="elevated" class="absolute top-36 right-6 w-72 bg-surface-container-lowest border border-outline-variant rounded-lg p-gutter-md shadow-[0_4px_16px_rgba(0,32,70,0.08)] flex flex-col gap-gutter-sm">
+            <header class="flex items-center justify-between gap-gutter-sm">
+              <span class="font-mono text-mono-sm text-on-surface bg-highlight-emerald px-gutter-sm py-0.5 rounded-sm tabular-nums" data-design-text-token="mono-sm">Para 325 • p. 264</span>
+              <span class="font-label text-label-sm text-on-surface-variant" data-design-text-token="label-sm">Proportionality</span>
+            </header>
+            <p class="font-body text-body-sm text-on-surface text-pretty" data-design-text-token="body-sm">
+              Four-fold standard: (i) Legitimate state aim; (ii) Rational nexus; (iii) Least restrictive measure; (iv) Proportionality stricto sensu.
+            </p>
+            <footer class="flex items-center justify-between pt-gutter-xs border-t border-surface-container">
+              <span class="font-mono text-mono-sm text-on-surface-variant" data-design-text-token="mono-sm">Chandrachud, J.</span>
+              <button type="button" class="inline-flex items-center gap-1 font-label text-label-sm text-accent-blue hover:underline cursor-pointer">
+                <span>Jump to p. 264</span>
+                <span class="material-symbols-outlined text-[13px]" aria-hidden="true">open_in_new</span>
+              </button>
+            </footer>
+          </article>
+
+          <!-- Card 3: Overruled Precedent Card (Rose Tag) -->
+          <article data-component-id="card-elevated" data-component-type="card" data-component-variant="elevated" class="absolute top-72 left-6 w-72 bg-surface-container-lowest border border-outline-variant rounded-lg p-gutter-md shadow-[0_4px_16px_rgba(0,32,70,0.08)] flex flex-col gap-gutter-sm">
+            <header class="flex items-center justify-between gap-gutter-sm">
+              <span class="font-mono text-mono-sm text-error bg-highlight-rose px-gutter-sm py-0.5 rounded-sm tabular-nums" data-design-text-token="mono-sm">Para 143 • Overruled</span>
+              <span class="font-label text-label-sm text-on-surface-variant" data-design-text-token="label-sm">Precedent</span>
+            </header>
+            <p class="font-body text-body-sm text-on-surface text-pretty" data-design-text-token="body-sm">
+              M.P. Sharma (AIR 1954 SC 300) and Kharak Singh (AIR 1963 SC 1295) overruled on non-recognition of privacy.
+            </p>
+          </article>
+
+          <!-- Card 4: Sticky Note (Amber) -->
+          <article data-component-id="card-interactive-2" data-component-type="card" data-component-variant="interactive" class="absolute bottom-24 left-6 w-64 bg-highlight-amber border border-outline-variant rounded-lg p-gutter-md shadow-[0_4px_16px_rgba(0,32,70,0.08)] flex flex-col gap-gutter-xs">
+            <header class="flex items-center justify-between">
+              <span class="font-title text-title-sm text-on-surface" data-design-text-token="title-sm">Oral Submission Note</span>
+              <span class="material-symbols-outlined text-[16px] text-warning" aria-hidden="true">sticky_note_2</span>
+            </header>
+            <p class="font-body text-body-sm text-on-surface text-pretty" data-design-text-token="body-sm">
+              Emphasise prong (iii) &#34;least restrictive alternative&#34; when challenging Sec. 69A blocking orders issued without hearing the originator.
+            </p>
+          </article>
+
+          <!-- Card 5: Editable Research Note Card -->
+          <article data-component-id="card-elevated" data-component-type="card" data-component-variant="elevated" class="absolute bottom-12 right-6 w-72 bg-surface-container-lowest border border-outline-variant rounded-lg p-gutter-md shadow-[0_4px_16px_rgba(0,32,70,0.08)] flex flex-col gap-gutter-sm">
+            <header class="flex items-center justify-between border-b border-surface-container pb-gutter-xs">
+              <div class="flex items-center gap-gutter-xs">
+                <span class="material-symbols-outlined text-[16px] text-primary" aria-hidden="true">edit_note</span>
+                <h3 class="font-title text-title-sm text-primary truncate" data-design-text-token="title-sm">Written Submissions — Ground B</h3>
+              </div>
+              <span class="font-label text-label-sm text-on-surface-variant shrink-0" data-design-text-token="label-sm">Editable</span>
+            </header>
+            <ul class="flex flex-col gap-gutter-xs font-body text-body-sm text-on-surface list-disc pl-gutter-md">
+              <li data-design-text-token="body-sm">Read Shreya Singhal (2015) 5 SCC 1 alongside Puttaswamy Para 325.</li>
+              <li data-design-text-token="body-sm">Whole-website blocking fails necessity test when specific URLs can be severed.</li>
+            </ul>
+          </article>
+
+          <!-- Floating Canvas Zoom Controls (Bottom Center-Right) -->
+          <div class="absolute bottom-4 right-6 flex items-center gap-gutter-xs bg-surface-container-lowest border border-outline-variant rounded px-gutter-sm py-gutter-xs shadow-[0_4px_16px_rgba(0,32,70,0.08)]">
+            <button type="button" aria-label="Zoom out canvas" class="text-on-surface-variant hover:text-primary cursor-pointer">
+              <span class="material-symbols-outlined text-[16px]">remove</span>
+            </button>
+            <span class="font-mono text-mono-sm text-on-surface tabular-nums px-gutter-xs" data-design-text-token="mono-sm">85%</span>
+            <button type="button" aria-label="Zoom in canvas" class="text-on-surface-variant hover:text-primary cursor-pointer">
+              <span class="material-symbols-outlined text-[16px]">add</span>
+            </button>
+            <div class="h-4 w-px bg-outline-variant mx-gutter-xs"></div>
+            <button type="button" aria-label="Fit workspace to screen" class="font-label text-label-sm text-primary hover:underline cursor-pointer" data-design-text-token="label-sm">Fit</button>
+          </div>
+        </div>
+      </section>
+
+    </main>
+  </div>
+
+
+
+</body></html>

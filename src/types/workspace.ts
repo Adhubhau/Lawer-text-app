@@ -1,0 +1,109 @@
+export type PdfTool =
+  | 'select'
+  | 'highlight'
+  | 'underline'
+  | 'strikeout'
+  | 'draw';
+
+export type AnnotationColor = 'amber' | 'blue' | 'emerald' | 'rose';
+
+export type AnnotationStyle = 'highlight' | 'underline' | 'strikeout';
+
+export interface TextSpanAnnotation {
+  id: string;
+  start: number;
+  end: number;
+  style: AnnotationStyle;
+  color: AnnotationColor;
+}
+
+export interface DocumentParagraph {
+  id: string;
+  number: string;
+  text: string;
+  bookmarked?: boolean;
+  linkedCardId?: string;
+  linkedLabel?: string;
+  annotations: TextSpanAnnotation[];
+}
+
+export interface FreehandStroke {
+  id: string;
+  pageNumber: number;
+  points: Array<{ x: number; y: number }>;
+  color: string;
+}
+
+export interface DocumentPage {
+  pageNumber: number;
+  courtHeader?: string;
+  caseTitle?: string;
+  citationLine?: string;
+  paragraphs: DocumentParagraph[];
+}
+
+export interface LegalDocument {
+  id: string;
+  ownerId?: string;
+  filename: string;
+  icon: 'picture_as_pdf' | 'description' | 'gavel';
+  storagePath?: string;
+  downloadUrl?: string;
+  uploadedAt?: string;
+  totalPages: number;
+  currentPage: number;
+  pages: DocumentPage[];
+  strokes: FreehandStroke[];
+}
+
+export type CanvasCardType = 'excerpt' | 'sticky' | 'editable_note';
+export type CardTagTone = 'blue' | 'emerald' | 'rose' | 'amber' | 'neutral';
+
+export interface CanvasCard {
+  id: string;
+  type: CanvasCardType;
+  x: number;
+  y: number;
+  width: number;
+  badgeText?: string;
+  badgeTone: CardTagTone;
+  categoryLabel?: string;
+  title?: string;
+  body?: string;
+  bullets?: string[];
+  footerMeta?: string;
+  jumpTarget?: {
+    docId: string;
+    pageNumber: number;
+    paragraphId: string;
+    label: string;
+  };
+  highlightedBorder?: boolean;
+}
+
+export interface CanvasLink {
+  id: string;
+  fromCardId: string;
+  toCardId: string;
+  color: 'blue' | 'neutral';
+  dashed?: boolean;
+}
+
+export interface WorkspaceSettings {
+  autoSave: boolean;
+  showGridDots: boolean;
+  defaultHighlightColor: AnnotationColor;
+}
+
+export interface MatterWorkspace {
+  id: string;
+  ownerId?: string;
+  title: string;
+  court: string;
+  updatedAt: string;
+  documents: LegalDocument[];
+  closedDocuments?: LegalDocument[];
+  activeDocId: string;
+  cards: CanvasCard[];
+  links: CanvasLink[];
+}

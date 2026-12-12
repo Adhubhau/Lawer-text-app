@@ -1,0 +1,6 @@
+{
+  "name": "Lawyer Text",
+  "description": "Split-screen legal research workspace with interactive PDF judgment reader, citation linking, and infinite research canvas.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

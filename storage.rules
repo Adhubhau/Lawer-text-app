@@ -1,0 +1,52 @@
+rules_version = '2';
+
+service firebase.storage {
+  match /b/{bucket}/o {
+    // Global default deny
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+
+    function isOwner(userId) {
+      return request.auth != null
+        && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidPdfFilename(fileName) {
+      return fileName is string
+        && fileName.size() >= 5
+        && fileName.size() <= 200
+        && fileName.matches('^[a-zA-Z0-9._\\-]+\\.pdf$');
+    }
+
+    // Private per-user legal PDF storage
+    match /users/{userId}/projects/{projectId}/documents/{fileName} {
+      allow get: if isOwner(userId)
+        && isValidId(userId)
+        && isValidId(projectId)
+        && isValidPdfFilename(fileName);
+
+      allow list: if isOwner(userId)
+        && isValidId(userId)
+        && isValidId(projectId);
+
+      allow create, update: if isOwner(userId)
+        && isValidId(userId)
+        && isValidId(projectId)
+        && isValidPdfFilename(fileName)
+        && request.resource != null
+        && request.resource.contentType == 'application/pdf'
+        && request.resource.size > 0
+        && request.resource.size <= 50 * 1024 * 1024;
+
+      allow delete: if isOwner(userId)
+        && isValidId(userId)
+        && isValidId(projectId)
+        && isValidPdfFilename(fileName);
+    }
+  }
+}

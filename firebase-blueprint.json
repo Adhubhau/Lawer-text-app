@@ -1,0 +1,404 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private user account profile for a Lawyer Text researcher.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 320
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "photoUrl": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "displayName", "photoUrl", "createdAt", "updatedAt"]
+    },
+    "ResearchProject": {
+      "title": "ResearchProject",
+      "description": "A legal matter workspace containing PDF authorities, annotations, canvas notes, and citation links.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "court": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "activeDocId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "autoSave": {
+          "type": "boolean"
+        },
+        "showGridDots": {
+          "type": "boolean"
+        },
+        "defaultHighlightColor": {
+          "type": "string",
+          "enum": ["amber", "blue", "emerald", "rose"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "title",
+        "court",
+        "activeDocId",
+        "autoSave",
+        "showGridDots",
+        "defaultHighlightColor",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ProjectDocument": {
+      "title": "ProjectDocument",
+      "description": "Metadata for a legal PDF authority attached to a project, optionally backed by private Firebase Storage.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "projectId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "filename": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "icon": {
+          "type": "string",
+          "enum": ["picture_as_pdf", "description", "gavel"]
+        },
+        "storagePath": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "totalPages": {
+          "type": "integer"
+        },
+        "currentPage": {
+          "type": "integer"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "projectId",
+        "filename",
+        "icon",
+        "storagePath",
+        "totalPages",
+        "currentPage",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "DocumentAnnotation": {
+      "title": "DocumentAnnotation",
+      "description": "Text span highlight, underline, or strikeout annotation anchored to a document paragraph.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "projectId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "documentId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "pageNumber": {
+          "type": "integer"
+        },
+        "paragraphId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "startOffset": {
+          "type": "integer"
+        },
+        "endOffset": {
+          "type": "integer"
+        },
+        "style": {
+          "type": "string",
+          "enum": ["highlight", "underline", "strikeout"]
+        },
+        "color": {
+          "type": "string",
+          "enum": ["amber", "blue", "emerald", "rose"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "projectId",
+        "documentId",
+        "pageNumber",
+        "paragraphId",
+        "startOffset",
+        "endOffset",
+        "style",
+        "color",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ResearchNoteCard": {
+      "title": "ResearchNoteCard",
+      "description": "An excerpt, sticky note, or editable submission card placed on the infinite Research Canvas.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "projectId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "cardType": {
+          "type": "string",
+          "enum": ["excerpt", "sticky", "editable_note"]
+        },
+        "posX": {
+          "type": "number"
+        },
+        "posY": {
+          "type": "number"
+        },
+        "width": {
+          "type": "number"
+        },
+        "badgeText": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "badgeTone": {
+          "type": "string",
+          "enum": ["blue", "emerald", "rose", "amber", "neutral"]
+        },
+        "categoryLabel": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "body": {
+          "type": "string",
+          "maxLength": 4000
+        },
+        "bullets": {
+          "type": "array"
+        },
+        "footerMeta": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "sourceDocumentId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "sourcePageNumber": {
+          "type": "integer"
+        },
+        "sourceParagraphId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "highlightedBorder": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "projectId",
+        "cardType",
+        "posX",
+        "posY",
+        "width",
+        "badgeText",
+        "badgeTone",
+        "categoryLabel",
+        "title",
+        "body",
+        "bullets",
+        "footerMeta",
+        "sourceDocumentId",
+        "sourcePageNumber",
+        "sourceParagraphId",
+        "highlightedBorder",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "WorkspaceLink": {
+      "title": "WorkspaceLink",
+      "description": "A visual connector edge linking two Research Canvas cards within a project.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "projectId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "fromCardId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "toCardId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "color": {
+          "type": "string",
+          "enum": ["blue", "neutral"]
+        },
+        "dashed": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "projectId",
+        "fromCardId",
+        "toCardId",
+        "color",
+        "dashed",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user profiles isolated strictly to the owning authenticated user."
+    },
+    "/projects/{projectId}": {
+      "schema": { "$ref": "#/entities/ResearchProject" },
+      "description": "Legal matter workspaces owned by an authenticated user."
+    },
+    "/projects/{projectId}/documents/{documentId}": {
+      "schema": { "$ref": "#/entities/ProjectDocument" },
+      "description": "PDF authorities attached to a project."
+    },
+    "/projects/{projectId}/annotations/{annotationId}": {
+      "schema": { "$ref": "#/entities/DocumentAnnotation" },
+      "description": "Text highlights, underlines, and strikeouts anchored to PDF paragraphs."
+    },
+    "/projects/{projectId}/notes/{noteId}": {
+      "schema": { "$ref": "#/entities/ResearchNoteCard" },
+      "description": "Research Canvas cards (excerpts, sticky notes, and written submission notes)."
+    },
+    "/projects/{projectId}/links/{linkId}": {
+      "schema": { "$ref": "#/entities/WorkspaceLink" },
+      "description": "Connector links between Research Canvas cards."
+    }
+  }
+}
