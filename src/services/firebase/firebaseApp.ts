@@ -7,7 +7,10 @@ import {
   getFirestore,
 } from 'firebase/firestore';
 import { FirebaseStorage, getStorage } from 'firebase/storage';
-import provisionedFirebaseConfig from '../../../firebase-applet-config.json';
+import {
+  firestoreDatabaseId as provisionedFirestoreDatabaseId,
+  projectId as provisionedProjectId,
+} from '../../../firebase-applet-config.json';
 
 export enum OperationType {
   CREATE = 'create',
@@ -101,9 +104,9 @@ function readFirebaseEnv(): RawFirebaseEnvConfig {
   const matchedProvisionedDb =
     !explicitDatabaseId &&
     projectId &&
-    projectId === provisionedFirebaseConfig.projectId &&
-    provisionedFirebaseConfig.firestoreDatabaseId
-      ? provisionedFirebaseConfig.firestoreDatabaseId
+    projectId === provisionedProjectId &&
+    provisionedFirestoreDatabaseId
+      ? provisionedFirestoreDatabaseId
       : '';
 
   return {
