@@ -6,8 +6,6 @@ import {
   getDocFromServer,
   getFirestore,
 } from 'firebase/firestore';
-import { FirebaseStorage, getStorage } from 'firebase/storage';
-import provisionedFirebaseConfig from '../../../firebase-applet-config.json';
 
 export enum OperationType {
   CREATE = 'create',
@@ -95,25 +93,14 @@ function cleanEnvValue(value: unknown): string {
 }
 
 function readFirebaseEnv(): RawFirebaseEnvConfig {
-  const env = import.meta.env;
-  const projectId = cleanEnvValue(env.VITE_FIREBASE_PROJECT_ID);
-  const explicitDatabaseId = cleanEnvValue(env.VITE_FIREBASE_DATABASE_ID);
-  const matchedProvisionedDb =
-    !explicitDatabaseId &&
-    projectId &&
-    projectId === provisionedFirebaseConfig.projectId &&
-    provisionedFirebaseConfig.firestoreDatabaseId
-      ? provisionedFirebaseConfig.firestoreDatabaseId
-      : '';
-
   return {
-    apiKey: cleanEnvValue(env.VITE_FIREBASE_API_KEY),
-    authDomain: cleanEnvValue(env.VITE_FIREBASE_AUTH_DOMAIN),
-    projectId,
-    storageBucket: cleanEnvValue(env.VITE_FIREBASE_STORAGE_BUCKET),
-    messagingSenderId: cleanEnvValue(env.VITE_FIREBASE_MESSAGING_SENDER_ID),
-    appId: cleanEnvValue(env.VITE_FIREBASE_APP_ID),
-    databaseId: explicitDatabaseId || matchedProvisionedDb,
+    apiKey: cleanEnvValue(import.meta.env.VITE_FIREBASE_API_KEY),
+    authDomain: cleanEnvValue(import.meta.env.VITE_FIREBASE_AUTH_DOMAIN),
+    projectId: cleanEnvValue(import.meta.env.VITE_FIREBASE_PROJECT_ID),
+    storageBucket: cleanEnvValue(import.meta.env.VITE_FIREBASE_STORAGE_BUCKET),
+    messagingSenderId: cleanEnvValue(import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID),
+    appId: cleanEnvValue(import.meta.env.VITE_FIREBASE_APP_ID),
+    databaseId: cleanEnvValue(import.meta.env.VITE_FIREBASE_DATABASE_ID),
   };
 }
 
@@ -153,11 +140,10 @@ function initializeFirebaseSingleton(): {
   app: FirebaseApp | null;
   auth: Auth | null;
   db: Firestore | null;
-  storage: FirebaseStorage | null;
 } {
   const summary = getFirebaseConfigSummary();
   if (!summary.isConfigured) {
-    return { app: null, auth: null, db: null, storage: null };
+    return { app: null, auth: null, db: null };
   }
 
   const raw = readFirebaseEnv();
@@ -178,13 +164,11 @@ function initializeFirebaseSingleton(): {
   const dbInstance = raw.databaseId
     ? getFirestore(app, raw.databaseId)
     : getFirestore(app);
-  const storageInstance = getStorage(app);
 
   return {
     app,
     auth: authInstance,
     db: dbInstance,
-    storage: storageInstance,
   };
 }
 
@@ -193,7 +177,6 @@ const singleton = initializeFirebaseSingleton();
 export const firebaseApp: FirebaseApp | null = singleton.app;
 export const auth: Auth | null = singleton.auth;
 export const db: Firestore | null = singleton.db;
-export const storage: FirebaseStorage | null = singleton.storage;
 export const googleAuthProvider = new GoogleAuthProvider();
 
 function sanitizeFirebaseMessage(rawMessage: string): string {

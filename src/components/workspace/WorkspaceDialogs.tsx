@@ -1,8 +1,15 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { UseFirebaseStatusState } from '../../hooks/useFirebaseStatus';
-import { uploadPrivatePdf } from '../../services/firebase/storageService';
+import { extractPdfDocumentSummary } from '../../services/pdf/pdfjsRuntime';
+import {
+  formatBytes,
+  isLocalIndexedDbPath,
+  LocalStorageQuotaInfo,
+  pdfStorageProvider,
+} from '../../services/storage';
 import {
   AnnotationColor,
+  DocumentPage,
   LegalDocument,
   MatterWorkspace,
   WorkspaceSettings,
@@ -19,6 +26,10 @@ interface WorkspaceDialogsProps {
   firebaseStatus: UseFirebaseStatusState;
   pendingRemoveDoc: LegalDocument | null;
   onAddDocument: (doc: LegalDocument) => void;
+  onSelectDocument: (docId: string) => void;
+  onReopenDocument: (docId: string) => void;
+  onRenameDocument: (docId: string, nextFilename: string) => void;
+  onRequestRemoveDoc: (doc: LegalDocument) => void;
   onCloseDocumentTab: (docId: string) => void;
   onDeleteDocumentPermanently: (docId: string) => Promise<void>;
   onUpdateSettings: (patch: Partial<WorkspaceSettings>) => void;
@@ -65,6 +76,10 @@ export const WorkspaceDialogs: React.FC<WorkspaceDialogsProps> = ({
   firebaseStatus,
   pendingRemoveDoc,
   onAddDocument,
+  onSelectDocument,
+  onReopenDocument,
+  onRenameDocument,
+  onRequestRemoveDoc,
   onCloseDocumentTab,
   onDeleteDocumentPermanently,
   onUpdateSettings,
@@ -75,11 +90,16 @@ export const WorkspaceDialogs: React.FC<WorkspaceDialogsProps> = ({
   const [docCitation, setDocCitation] = useState('');
   const [docCourt, setDocCourt] = useState('');
   const [docBodyText, setDocBodyText] = useState('');
+  const [stagedDocId, setStagedDocId] = useState<string | null>(null);
   const [uploadedStoragePath, setUploadedStoragePath] = useState<string | undefined>(undefined);
-  const [uploadedDownloadUrl, setUploadedDownloadUrl] = useState<string | undefined>(undefined);
+  const [stagedTotalPages, setStagedTotalPages] = useState<number>(1);
+  const [stagedPages, setStagedPages] = useState<DocumentPage[] | null>(null);
   const [uploadNotice, setUploadNotice] = useState<string | null>(null);
+  const [uploadError, setUploadError] = useState<string | null>(null);
   const [uploadingPdf, setUploadingPdf] = useState(false);
+  const [quotaInfo, setQuotaInfo] = useState<LocalStorageQuotaInfo | null>(null);
 
+  const [renameDraft, setRenameDraft] = useState('');
   const [deletingDoc, setDeletingDoc] = useState(false);
   const [deleteDocError, setDeleteDocError] = useState<string | null>(null);
   const [confirmPermanentDelete, setConfirmPermanentDelete] = useState(false);
@@ -96,9 +116,46 @@ export const WorkspaceDialogs: React.FC<WorkspaceDialogsProps> = ({
   const [authName, setAuthName] = useState('');
   const [verificationNotice, setVerificationNotice] = useState<string | null>(null);
 
+  useEffect(() => {
+    if (pendingRemoveDoc) {
+      setRenameDraft(pendingRemoveDoc.filename);
+      setDeleteDocError(null);
+      setConfirmPermanentDelete(false);
+    }
+  }, [pendingRemoveDoc]);
+
+  useEffect(() => {
+    if (activeDialog !== 'add_doc') return;
+    let active = true;
+    const uid = firebaseStatus.user?.uid ?? '';
+    pdfStorageProvider
+      .getQuotaInfo(uid)
+      .then((info) => {
+        if (active) setQuotaInfo(info);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [activeDialog, firebaseStatus.user?.uid, matter.documents.length, matter.closedDocuments?.length]);
+
   const markdownBrief = useMemo(() => buildMarkdownBrief(matter), [matter]);
 
   if (!activeDialog) return null;
+
+  const handleCloseWithCleanup = () => {
+    const uid = firebaseStatus.user?.uid;
+    if (activeDialog === 'add_doc' && uid && uploadedStoragePath) {
+      pdfStorageProvider.deletePdf(uid, uploadedStoragePath).catch(() => {});
+    }
+    setStagedDocId(null);
+    setUploadedStoragePath(undefined);
+    setStagedTotalPages(1);
+    setStagedPages(null);
+    setUploadNotice(null);
+    setUploadError(null);
+    onClose();
+  };
 
   const shareUrl = `${window.location.origin}${window.location.pathname}#matter=${encodeURIComponent(
     matter.id
@@ -118,28 +175,65 @@ export const WorkspaceDialogs: React.FC<WorkspaceDialogsProps> = ({
 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
+
+    const uid = firebaseStatus.user?.uid;
     setUploadNotice(null);
-    setUploadedStoragePath(undefined);
-    setUploadedDownloadUrl(undefined);
+    setUploadError(null);
+
+    // Replace any previously staged local PDF if user picks another file
+    if (uid && uploadedStoragePath) {
+      pdfStorageProvider.deletePdf(uid, uploadedStoragePath).catch(() => {});
+      setUploadedStoragePath(undefined);
+    }
+    setStagedTotalPages(1);
+    setStagedPages(null);
+
     setDocFilename(file.name);
     if (!docCaseTitle.trim()) {
       setDocCaseTitle(file.name.replace(/\.(pdf|txt|md)$/i, '').replace(/[_-]+/g, ' '));
     }
 
     if (file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf')) {
+      if (!uid) {
+        setUploadError('Sign in to store PDF documents in your private local library.');
+        return;
+      }
       setUploadingPdf(true);
+      const nextDocId = stagedDocId ?? `doc-${Date.now()}`;
+      setStagedDocId(nextDocId);
       try {
-        const uploaded = await uploadPrivatePdf(matter.id, file);
-        setDocFilename(uploaded.filename);
-        setUploadedStoragePath(uploaded.storagePath);
-        setUploadedDownloadUrl(uploaded.downloadUrl);
-        setUploadNotice(`Uploaded privately to your Firebase Storage (${uploaded.filename}).`);
-      } catch (err) {
+        // Validate PDF binary & extract real page count + text via PDF.js before saving
+        const summary = await extractPdfDocumentSummary(file, nextDocId, {
+          filename: file.name,
+          courtHeader: docCourt.trim() || undefined,
+          caseTitle:
+            docCaseTitle.trim() ||
+            file.name.replace(/\.(pdf|txt|md)$/i, '').replace(/[_-]+/g, ' '),
+          citationLine: docCitation.trim() || undefined,
+        });
+
+        const stored = await pdfStorageProvider.savePdf(uid, matter.id, nextDocId, file);
+        setDocFilename(stored.filename);
+        setUploadedStoragePath(stored.storagePath);
+        setStagedTotalPages(summary.totalPages);
+        setStagedPages(summary.pages);
         setUploadNotice(
+          `Saved locally in this browser (${stored.filename} · ${summary.totalPages} ${
+            summary.totalPages === 1 ? 'page' : 'pages'
+          } · ${formatBytes(stored.sizeBytes)}).`
+        );
+        const updatedQuota = await pdfStorageProvider.getQuotaInfo(uid);
+        setQuotaInfo(updatedQuota);
+      } catch (err) {
+        setStagedDocId(null);
+        setStagedTotalPages(1);
+        setStagedPages(null);
+        setUploadError(
           err instanceof Error
             ? err.message
-            : 'Unable to upload PDF to Firebase Storage. You can still attach transcript text locally.'
+            : 'Unable to validate or save PDF locally in this browser.'
         );
       } finally {
         setUploadingPdf(false);
@@ -162,43 +256,79 @@ export const WorkspaceDialogs: React.FC<WorkspaceDialogsProps> = ({
       .map((p) => p.trim())
       .filter(Boolean);
 
-    const fallbackParagraph = uploadedStoragePath
-      ? `PDF uploaded to your private cloud library (${cleanFilename}). Paste judgment text here or annotate excerpts on the research canvas.`
-      : 'No paragraph text provided yet.';
-
-    const paragraphs = (rawParas.length > 0 ? rawParas : [fallbackParagraph]).map(
-      (text, idx) => ({
-        id: `doc-p-${Date.now()}-${idx + 1}`,
-        number: String(idx + 1),
-        text,
-        annotations: [],
-      })
-    );
-
     const ensuredFilename = cleanFilename.toLowerCase().endsWith('.pdf')
       ? cleanFilename
       : `${cleanFilename}.pdf`;
 
+    const docId = stagedDocId ?? `doc-${Date.now()}`;
+    const resolvedTitle = docCaseTitle.trim() || ensuredFilename.replace(/\.pdf$/i, '');
+
+    let pages: DocumentPage[];
+    let totalPages: number;
+
+    if (rawParas.length > 0) {
+      pages = [
+        {
+          pageNumber: 1,
+          courtHeader: docCourt.trim() || undefined,
+          caseTitle: resolvedTitle,
+          citationLine: docCitation.trim() || undefined,
+          paragraphs: rawParas.map((text, idx) => ({
+            id: `${docId}-p1-para-${idx + 1}`,
+            number: String(idx + 1),
+            text,
+            annotations: [],
+          })),
+        },
+      ];
+      totalPages = Math.max(1, stagedTotalPages);
+    } else if (stagedPages && stagedPages.length > 0) {
+      pages = stagedPages.map((page, index) =>
+        index === 0
+          ? {
+              ...page,
+              courtHeader: docCourt.trim() || page.courtHeader,
+              caseTitle: resolvedTitle,
+              citationLine: docCitation.trim() || page.citationLine,
+            }
+          : page
+      );
+      totalPages = Math.max(1, stagedTotalPages);
+    } else {
+      const fallbackParagraph = uploadedStoragePath
+        ? `PDF stored locally in this browser (${ensuredFilename}). Local PDFs persist across refresh, logout, and login on this device, and do not automatically sync across devices.`
+        : 'No paragraph text provided yet.';
+
+      pages = [
+        {
+          pageNumber: 1,
+          courtHeader: docCourt.trim() || undefined,
+          caseTitle: resolvedTitle,
+          citationLine: docCitation.trim() || undefined,
+          paragraphs: [
+            {
+              id: `${docId}-p1-para-1`,
+              number: '1',
+              text: fallbackParagraph,
+              annotations: [],
+            },
+          ],
+        },
+      ];
+      totalPages = Math.max(1, stagedTotalPages);
+    }
+
     const newDoc: LegalDocument = {
-      id: `doc-${Date.now()}`,
+      id: docId,
       ownerId: firebaseStatus.user?.uid,
       filename: ensuredFilename,
       icon: 'picture_as_pdf',
       storagePath: uploadedStoragePath,
-      downloadUrl: uploadedDownloadUrl,
       uploadedAt: new Date().toISOString(),
-      totalPages: 1,
+      totalPages,
       currentPage: 1,
       strokes: [],
-      pages: [
-        {
-          pageNumber: 1,
-          courtHeader: docCourt.trim() || undefined,
-          caseTitle: docCaseTitle.trim() || ensuredFilename.replace(/\.pdf$/i, ''),
-          citationLine: docCitation.trim() || undefined,
-          paragraphs,
-        },
-      ],
+      pages,
     };
 
     onAddDocument(newDoc);
@@ -207,9 +337,12 @@ export const WorkspaceDialogs: React.FC<WorkspaceDialogsProps> = ({
     setDocCitation('');
     setDocCourt('');
     setDocBodyText('');
+    setStagedDocId(null);
     setUploadedStoragePath(undefined);
-    setUploadedDownloadUrl(undefined);
+    setStagedTotalPages(1);
+    setStagedPages(null);
     setUploadNotice(null);
+    setUploadError(null);
     onClose();
   };
 
@@ -218,7 +351,7 @@ export const WorkspaceDialogs: React.FC<WorkspaceDialogsProps> = ({
       className="fixed inset-0 z-50 bg-primary/35 backdrop-blur-[2px] flex items-center justify-center p-4"
       role="dialog"
       aria-modal="true"
-      onClick={onClose}
+      onClick={handleCloseWithCleanup}
     >
       <div
         onClick={(e) => e.stopPropagation()}
@@ -238,8 +371,8 @@ export const WorkspaceDialogs: React.FC<WorkspaceDialogsProps> = ({
                 : 'settings'}
             </span>
             <h2 className="font-headline text-headline-md text-primary">
-              {activeDialog === 'add_doc' && 'Upload PDF / Add Legal Document'}
-              {activeDialog === 'remove_doc' && 'Remove PDF Document'}
+              {activeDialog === 'add_doc' && 'Upload PDF & Document Library'}
+              {activeDialog === 'remove_doc' && 'Manage PDF Document'}
               {activeDialog === 'share' && 'Share Research Workspace'}
               {activeDialog === 'export' && 'Export Research Brief'}
               {activeDialog === 'settings' && 'Workspace Settings'}
@@ -247,7 +380,7 @@ export const WorkspaceDialogs: React.FC<WorkspaceDialogsProps> = ({
           </div>
           <button
             type="button"
-            onClick={onClose}
+            onClick={handleCloseWithCleanup}
             aria-label="Close dialog"
             className="w-8 h-8 rounded flex items-center justify-center text-on-surface-variant hover:bg-surface-container hover:text-primary cursor-pointer"
           >
@@ -258,14 +391,23 @@ export const WorkspaceDialogs: React.FC<WorkspaceDialogsProps> = ({
         <div className="p-5 sm:p-6 overflow-y-auto flex-1 flex flex-col gap-5">
           {activeDialog === 'add_doc' && (
             <form onSubmit={handleSubmitNewDoc} className="flex flex-col gap-4">
-              <div className="flex flex-col gap-2 bg-surface-container-low border border-outline-variant rounded p-3">
+              <div className="flex flex-col gap-2.5 bg-surface-container-low border border-outline-variant rounded p-3">
                 <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div className="text-body-sm text-on-surface-variant">
-                    Upload a private `.pdf` to Firebase Storage (signed-in users) or import a
-                    `.txt`/`.md` transcript.
+                  <div className="text-body-sm text-on-surface-variant flex-1 min-w-[220px]">
+                    Upload a private <span className="font-mono">.pdf</span> stored locally in this
+                    browser (IndexedDB), or import a <span className="font-mono">.txt</span>/
+                    <span className="font-mono">.md</span> transcript.
                   </div>
-                  <label className="px-3 py-1.5 rounded bg-surface-container-lowest border border-outline-variant font-label text-label-sm text-primary hover:bg-surface-container cursor-pointer shrink-0">
-                    {uploadingPdf ? 'Uploading...' : 'Upload PDF / Text'}
+                  <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded bg-surface-container-lowest border border-outline-variant font-label text-label-sm text-primary hover:bg-surface-container cursor-pointer shrink-0">
+                    {uploadingPdf && (
+                      <span
+                        className="material-symbols-outlined text-[14px] animate-spin"
+                        aria-hidden="true"
+                      >
+                        progress_activity
+                      </span>
+                    )}
+                    <span>{uploadingPdf ? 'Saving locally...' : 'Choose PDF / Text'}</span>
                     <input
                       type="file"
                       accept=".pdf,.txt,.md,application/pdf"
@@ -275,8 +417,63 @@ export const WorkspaceDialogs: React.FC<WorkspaceDialogsProps> = ({
                     />
                   </label>
                 </div>
+
+                <div className="flex items-start gap-2 text-body-sm text-on-surface-variant bg-surface-container-lowest border border-outline-variant/60 rounded px-2.5 py-2">
+                  <span
+                    className="material-symbols-outlined text-[16px] text-primary shrink-0 mt-0.5"
+                    aria-hidden="true"
+                  >
+                    devices
+                  </span>
+                  <span>
+                    Local PDFs persist across refresh, logout, and login on this browser, and{' '}
+                    <strong className="text-on-surface">do not automatically sync across devices</strong>.
+                    Document metadata, notes, and canvas links sync via Firestore.
+                  </span>
+                </div>
+
+                {quotaInfo && (
+                  <div className="flex flex-col gap-1 pt-0.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-mono-sm text-on-surface-variant">
+                      <span>
+                        Your local PDFs: {quotaInfo.userPdfCount}{' '}
+                        {quotaInfo.userPdfCount === 1 ? 'file' : 'files'} (
+                        {formatBytes(quotaInfo.userPdfBytes)})
+                      </span>
+                      {quotaInfo.supported && (
+                        <span>
+                          Browser quota: {formatBytes(quotaInfo.usedBytes)} /{' '}
+                          {formatBytes(quotaInfo.quotaBytes)} ({quotaInfo.percentUsed}%)
+                        </span>
+                      )}
+                    </div>
+                    {quotaInfo.warningLevel !== 'ok' && (
+                      <div
+                        role="alert"
+                        className={`px-2.5 py-1.5 rounded border text-body-sm ${
+                          quotaInfo.warningLevel === 'critical'
+                            ? 'bg-error-container/50 border-error/35 text-error'
+                            : 'bg-warning-container/60 border-warning/35 text-warning'
+                        }`}
+                      >
+                        {quotaInfo.warningLevel === 'critical'
+                          ? 'Browser local storage is nearly full. Delete unused PDFs permanently to avoid upload failures.'
+                          : 'Browser local storage usage is getting high. Consider deleting older unused PDFs from your library.'}
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 {uploadNotice && (
-                  <p className="text-body-sm text-primary font-mono">{uploadNotice}</p>
+                  <p className="text-body-sm text-success font-mono">{uploadNotice}</p>
+                )}
+                {uploadError && (
+                  <p
+                    role="alert"
+                    className="text-body-sm text-error bg-error-container/40 border border-error/30 rounded px-2.5 py-1.5"
+                  >
+                    {uploadError}
+                  </p>
                 )}
               </div>
 
@@ -350,13 +547,110 @@ export const WorkspaceDialogs: React.FC<WorkspaceDialogsProps> = ({
               </label>
 
               <div className="flex justify-end gap-2 pt-2">
-                <Button variant="secondary" onClick={onClose}>
+                <Button variant="secondary" onClick={handleCloseWithCleanup}>
                   Cancel
                 </Button>
                 <Button variant="primary" type="submit" disabled={uploadingPdf}>
-                  {uploadingPdf ? 'Uploading PDF...' : 'Add to Reader'}
+                  {uploadingPdf ? 'Saving PDF...' : 'Add to Reader'}
                 </Button>
               </div>
+
+              {(matter.documents.length > 0 || (matter.closedDocuments?.length ?? 0) > 0) && (
+                <div className="border-t border-outline-variant pt-4 mt-1 flex flex-col gap-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-title text-title-sm text-primary">
+                      Your Document Library
+                    </span>
+                    <span className="font-mono text-mono-sm text-on-surface-variant tabular-nums">
+                      {matter.documents.length} open · {matter.closedDocuments?.length ?? 0} closed
+                    </span>
+                  </div>
+
+                  <div className="flex flex-col gap-1.5 max-h-44 overflow-y-auto">
+                    {matter.documents.map((docItem) => (
+                      <div
+                        key={docItem.id}
+                        className="flex items-center justify-between gap-2 px-3 py-2 rounded bg-surface-container-low border border-outline-variant/60"
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span
+                            className="material-symbols-outlined text-[16px] text-accent-blue shrink-0"
+                            aria-hidden="true"
+                          >
+                            {docItem.icon}
+                          </span>
+                          <span className="font-mono text-mono-sm text-on-surface truncate">
+                            {docItem.filename}
+                          </span>
+                          <span className="font-label text-label-sm text-success shrink-0">
+                            Open
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-2.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onSelectDocument(docItem.id);
+                              onClose();
+                            }}
+                            className="font-label text-label-sm text-accent-blue hover:underline cursor-pointer"
+                          >
+                            Focus
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onRequestRemoveDoc(docItem)}
+                            className="font-label text-label-sm text-on-surface-variant hover:text-primary cursor-pointer"
+                          >
+                            Manage
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+
+                    {(matter.closedDocuments ?? []).map((closedDoc) => (
+                      <div
+                        key={closedDoc.id}
+                        className="flex items-center justify-between gap-2 px-3 py-2 rounded bg-surface-container-low border border-outline-variant/60"
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span
+                            className="material-symbols-outlined text-[16px] text-on-surface-variant shrink-0"
+                            aria-hidden="true"
+                          >
+                            {closedDoc.icon}
+                          </span>
+                          <span className="font-mono text-mono-sm text-on-surface truncate">
+                            {closedDoc.filename}
+                          </span>
+                          <span className="font-label text-label-sm text-on-surface-variant shrink-0">
+                            Closed
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-2.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onReopenDocument(closedDoc.id);
+                              onClose();
+                            }}
+                            className="font-label text-label-sm text-accent-blue hover:underline cursor-pointer"
+                          >
+                            Reopen
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onRequestRemoveDoc(closedDoc)}
+                            className="font-label text-label-sm text-error hover:underline cursor-pointer"
+                          >
+                            Manage
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
             </form>
           )}
 
@@ -374,9 +668,9 @@ export const WorkspaceDialogs: React.FC<WorkspaceDialogsProps> = ({
                     {pendingRemoveDoc.filename}
                   </div>
                   <div className="text-body-sm text-on-surface-variant mt-0.5">
-                    {pendingRemoveDoc.storagePath
-                      ? 'Stored privately in your Firebase Storage & Cloud Firestore metadata.'
-                      : 'Stored in your private workspace metadata.'}
+                    {isLocalIndexedDbPath(pendingRemoveDoc.storagePath)
+                      ? 'PDF file stored locally on this device (IndexedDB) · Metadata synced in Firestore.'
+                      : 'Metadata synced in your private Firestore workspace.'}
                   </div>
                 </div>
               </div>
@@ -390,30 +684,65 @@ export const WorkspaceDialogs: React.FC<WorkspaceDialogsProps> = ({
                 </div>
               )}
 
-              {/* Option 1: Close PDF Tab Only */}
-              <div className="p-4 rounded border border-outline-variant bg-surface-container-lowest flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                <div>
-                  <div className="font-title text-title-sm text-primary">
-                    Close Tab Only
-                  </div>
-                  <div className="text-body-sm text-on-surface-variant mt-0.5">
-                    Removes this PDF from your open reader tabs without deleting the original cloud file.
-                  </div>
+              {/* Option 0: Rename Document */}
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const trimmed = renameDraft.trim();
+                  if (!trimmed) return;
+                  onRenameDocument(pendingRemoveDoc.id, trimmed);
+                  onClose();
+                }}
+                className="p-4 rounded border border-outline-variant bg-surface-container-lowest flex flex-col gap-2.5"
+              >
+                <div className="font-title text-title-sm text-primary">Rename Document</div>
+                <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                  <input
+                    type="text"
+                    required
+                    maxLength={200}
+                    value={renameDraft}
+                    onChange={(e) => setRenameDraft(e.target.value)}
+                    aria-label="New PDF filename"
+                    className="flex-1 px-3 py-1.5 rounded border border-outline-variant font-mono text-mono-sm text-on-surface focus:outline-none focus:border-accent-blue"
+                  />
+                  <Button
+                    variant="secondary"
+                    type="submit"
+                    icon="edit"
+                    disabled={deletingDoc || !renameDraft.trim()}
+                  >
+                    Save Name
+                  </Button>
                 </div>
-                <Button
-                  variant="secondary"
-                  icon="tab_close"
-                  disabled={deletingDoc}
-                  onClick={() => {
-                    setDeleteDocError(null);
-                    setConfirmPermanentDelete(false);
-                    onCloseDocumentTab(pendingRemoveDoc.id);
-                    onClose();
-                  }}
-                >
-                  Close Tab
-                </Button>
-              </div>
+              </form>
+
+              {/* Option 1: Close PDF Tab Only */}
+              {matter.documents.some((d) => d.id === pendingRemoveDoc.id) && (
+                <div className="p-4 rounded border border-outline-variant bg-surface-container-lowest flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div>
+                    <div className="font-title text-title-sm text-primary">
+                      Close Tab Only
+                    </div>
+                    <div className="text-body-sm text-on-surface-variant mt-0.5">
+                      Removes this PDF from your open reader tabs while keeping the local PDF file on this device and its Firestore metadata.
+                    </div>
+                  </div>
+                  <Button
+                    variant="secondary"
+                    icon="tab_close"
+                    disabled={deletingDoc}
+                    onClick={() => {
+                      setDeleteDocError(null);
+                      setConfirmPermanentDelete(false);
+                      onCloseDocumentTab(pendingRemoveDoc.id);
+                      onClose();
+                    }}
+                  >
+                    Close Tab
+                  </Button>
+                </div>
+              )}
 
               {/* Option 2: Permanently Delete User's Document */}
               <div className="p-4 rounded border border-error/35 bg-error-container/20 flex flex-col gap-3">
@@ -423,7 +752,7 @@ export const WorkspaceDialogs: React.FC<WorkspaceDialogsProps> = ({
                       Delete Document Permanently
                     </div>
                     <div className="text-body-sm text-on-surface-variant mt-0.5">
-                      Permanently deletes your PDF from Firebase Storage and removes its Firestore metadata. This action cannot be undone.
+                      Permanently deletes this PDF from this browser&apos;s local storage (IndexedDB) and removes its Firestore metadata. This action cannot be undone.
                     </div>
                   </div>
                   {!confirmPermanentDelete && (
@@ -623,7 +952,7 @@ export const WorkspaceDialogs: React.FC<WorkspaceDialogsProps> = ({
                       Firebase Connection Status
                     </div>
                     <div className="text-body-sm text-on-surface-variant">
-                      Read-only Cloud Firestore, Auth, and Storage verification.
+                      Read-only Cloud Firestore and Authentication verification (Spark plan).
                     </div>
                   </div>
                   <span

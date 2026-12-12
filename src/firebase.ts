@@ -1,12 +1,11 @@
 /**
  * Reusable Firebase entry module exporting the single initialized
- * Firebase App, Auth, GoogleAuthProvider, Cloud Firestore, and Storage instances.
+ * Firebase App, Auth, GoogleAuthProvider, and Cloud Firestore instances.
  */
 export {
   firebaseApp,
   auth,
   db,
-  storage,
   googleAuthProvider,
   getFirebaseConfigSummary,
   testFirebaseConnection,

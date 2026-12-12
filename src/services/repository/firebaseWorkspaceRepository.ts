@@ -21,7 +21,7 @@ import {
   handleFirestoreError,
   OperationType,
 } from '../firebase/firebaseApp';
-import { deletePrivatePdf, getPrivatePdfDownloadUrl } from '../firebase/storageService';
+import { isLocalIndexedDbPath, pdfEditStorage, pdfStorageProvider } from '../storage';
 import { LocalWorkspaceRepository } from './localWorkspaceRepository';
 import { WorkspaceRepository, WorkspaceSnapshot } from './workspaceRepository';
 
@@ -36,17 +36,26 @@ function clamp(n: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, n));
 }
 
+function arraysEqual(a: unknown, b: string[]): boolean {
+  if (!Array.isArray(a) || a.length !== b.length) return false;
+  for (let i = 0; i < b.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
 function buildFallbackDocumentFromMetadata(
   docId: string,
-  data: Record<string, unknown>,
-  downloadUrl?: string
+  data: Record<string, unknown>
 ): LegalDocument {
-  const filename = typeof data.filename === 'string' && data.filename ? data.filename : 'Document.pdf';
+  const filename =
+    typeof data.filename === 'string' && data.filename ? data.filename : 'Document.pdf';
   const totalPages = clamp(Math.round(Number(data.totalPages ?? 1)), 1, 5000);
   const currentPage = clamp(Math.round(Number(data.currentPage ?? 1)), 1, totalPages);
   const icon =
     data.icon === 'description' || data.icon === 'gavel' ? data.icon : 'picture_as_pdf';
   const storagePath = typeof data.storagePath === 'string' ? data.storagePath : undefined;
+  const isLocalPdf = isLocalIndexedDbPath(storagePath);
 
   return {
     id: docId,
@@ -54,24 +63,23 @@ function buildFallbackDocumentFromMetadata(
     filename,
     icon,
     storagePath: storagePath || undefined,
-    downloadUrl,
     totalPages,
     currentPage,
     strokes: [],
     pages: [
       {
         pageNumber: currentPage,
-        courtHeader: 'CLOUD LEGAL AUTHORITY',
+        courtHeader: 'SYNCED LEGAL AUTHORITY',
         caseTitle: filename.replace(/\.pdf$/i, '').replace(/[_-]+/g, ' '),
-        citationLine: storagePath
-          ? 'Stored securely in your private Firebase Storage library'
-          : 'Synced document record',
+        citationLine: isLocalPdf
+          ? 'Metadata synced in Firestore · PDF stored locally on upload device'
+          : 'Synced document metadata',
         paragraphs: [
           {
             id: `${docId}-p-1`,
             number: '1',
-            text: storagePath
-              ? 'This PDF is stored in your private Firebase Storage library. Use the viewer or add notes on the research canvas.'
+            text: isLocalPdf
+              ? 'This document metadata is synced with your account. Its PDF binary is stored locally in the browser where it was uploaded and does not automatically sync across devices.'
               : 'Synced document metadata loaded from your private workspace.',
             annotations: [],
           },
@@ -82,7 +90,7 @@ function buildFallbackDocumentFromMetadata(
 }
 
 /**
- * User-isolated Cloud Firestore & Storage workspace repository.
+ * User-isolated Cloud Firestore metadata + modular PDF storage repository.
  * Every read, write, and delete is strictly scoped to auth.currentUser.uid.
  */
 export class FirebaseWorkspaceRepository implements WorkspaceRepository {
@@ -152,35 +160,37 @@ export class FirebaseWorkspaceRepository implements WorkspaceRepository {
         localClosedMap.set(d.id, d);
       }
 
-      const mergedOpenDocs: LegalDocument[] = [...localSnapshot.matter.documents];
-      const mergedClosedDocs: LegalDocument[] = [...(localSnapshot.matter.closedDocuments ?? [])];
+      const mergedOpenDocs: LegalDocument[] = localSnapshot.matter.documents.map((d) => ({ ...d }));
+      const mergedClosedDocs: LegalDocument[] = (localSnapshot.matter.closedDocuments ?? []).map(
+        (d) => ({ ...d })
+      );
 
       for (const remoteDoc of docsSnap.docs) {
         const data = remoteDoc.data();
         const remoteId = remoteDoc.id;
-        const inOpen = localDocMap.get(remoteId);
-        const inClosed = localClosedMap.get(remoteId);
+        const openIdx = mergedOpenDocs.findIndex((d) => d.id === remoteId);
+        const closedIdx = mergedClosedDocs.findIndex((d) => d.id === remoteId);
 
-        if (inOpen) {
-          if (typeof data.storagePath === 'string' && data.storagePath && !inOpen.storagePath) {
-            inOpen.storagePath = data.storagePath;
+        if (openIdx !== -1) {
+          const existing = mergedOpenDocs[openIdx];
+          if (typeof data.filename === 'string' && data.filename) {
+            existing.filename = data.filename;
+          }
+          if (typeof data.storagePath === 'string' && data.storagePath && !existing.storagePath) {
+            existing.storagePath = data.storagePath;
           }
           continue;
         }
-        if (inClosed) {
+        if (closedIdx !== -1) {
+          const existingClosed = mergedClosedDocs[closedIdx];
+          if (typeof data.filename === 'string' && data.filename) {
+            existingClosed.filename = data.filename;
+          }
           continue;
         }
 
-        // Document exists in user's Firestore (e.g. uploaded from another device)
-        let downloadUrl: string | undefined;
-        if (typeof data.storagePath === 'string' && data.storagePath) {
-          try {
-            downloadUrl = await getPrivatePdfDownloadUrl(data.storagePath);
-          } catch {
-            downloadUrl = undefined;
-          }
-        }
-        mergedOpenDocs.push(buildFallbackDocumentFromMetadata(remoteId, data, downloadUrl));
+        // Document exists in user's Firestore (e.g. uploaded earlier on this or another device)
+        mergedOpenDocs.push(buildFallbackDocumentFromMetadata(remoteId, data));
       }
 
       const remoteCards: CanvasCard[] = notesSnap.docs.map((d) => {
@@ -321,8 +331,8 @@ export class FirebaseWorkspaceRepository implements WorkspaceRepository {
         }
       }
 
-      // Sync user's documents & notes using owner-filtered queries
-      const [existingDocsSnap, existingNotesSnap] = await Promise.all([
+      // Sync user's documents, notes, and connector links using owner-filtered queries
+      const [existingDocsSnap, existingNotesSnap, existingLinksSnap] = await Promise.all([
         getDocs(
           query(
             collection(db, 'projects', projectId, 'documents'),
@@ -337,15 +347,45 @@ export class FirebaseWorkspaceRepository implements WorkspaceRepository {
             limit(100)
           )
         ),
+        getDocs(
+          query(
+            collection(db, 'projects', projectId, 'links'),
+            where('ownerId', '==', user.uid),
+            limit(100)
+          )
+        ),
       ]);
 
       const existingDocsMap = new Map(existingDocsSnap.docs.map((d) => [d.id, d.data()]));
       const existingNotesMap = new Map(existingNotesSnap.docs.map((d) => [d.id, d.data()]));
+      const existingLinksMap = new Map(existingLinksSnap.docs.map((d) => [d.id, d.data()]));
 
-      const batch = writeBatch(db);
-      let pendingWrites = 0;
+      // Phase A: Delete removed links first (before removing any notes they reference)
+      const activeCardIds = new Set(
+        snapshot.matter.cards.slice(0, 60).map((c) => sanitizeId(c.id, 'note-item'))
+      );
+      const activeLinkIds = new Set(
+        snapshot.matter.links.slice(0, 100).map((l) => sanitizeId(l.id, 'link-item'))
+      );
 
-      // Sync both open documents and closed (retained-in-cloud) documents
+      const cleanupBatch = writeBatch(db);
+      let cleanupWrites = 0;
+
+      for (const [existingLinkId] of existingLinksMap) {
+        if (!activeLinkIds.has(existingLinkId)) {
+          cleanupBatch.delete(doc(db, 'projects', projectId, 'links', existingLinkId));
+          cleanupWrites++;
+        }
+      }
+      if (cleanupWrites > 0) {
+        await cleanupBatch.commit();
+      }
+
+      // Phase B: Sync documents (creates + updates) and notes (creates + position/content updates + deletes)
+      const primaryBatch = writeBatch(db);
+      let primaryWrites = 0;
+      const secondaryUpdates: Array<() => Promise<void>> = [];
+
       const allTrackedDocs = [
         ...snapshot.matter.documents,
         ...(snapshot.matter.closedDocuments ?? []),
@@ -355,6 +395,7 @@ export class FirebaseWorkspaceRepository implements WorkspaceRepository {
         const docId = sanitizeId(documentItem.id, 'doc-item');
         const docRef = doc(db, 'projects', projectId, 'documents', docId);
         const existingDoc = existingDocsMap.get(docId);
+        const safeFilename = (documentItem.filename || 'Document.pdf').slice(0, 200);
         const safeTotalPages = clamp(Math.round(documentItem.totalPages || 1), 1, 5000);
         const safeCurrentPage = clamp(
           Math.round(documentItem.currentPage || 1),
@@ -364,10 +405,10 @@ export class FirebaseWorkspaceRepository implements WorkspaceRepository {
         const safeStoragePath = (documentItem.storagePath ?? '').slice(0, 500);
 
         if (!existingDoc) {
-          batch.set(docRef, {
+          primaryBatch.set(docRef, {
             ownerId: user.uid,
             projectId,
-            filename: (documentItem.filename || 'Document.pdf').slice(0, 200),
+            filename: safeFilename,
             icon: documentItem.icon,
             storagePath: safeStoragePath,
             totalPages: safeTotalPages,
@@ -375,22 +416,39 @@ export class FirebaseWorkspaceRepository implements WorkspaceRepository {
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
           });
-          pendingWrites++;
-        } else if (existingDoc.currentPage !== safeCurrentPage) {
-          batch.update(docRef, {
-            currentPage: safeCurrentPage,
-            updatedAt: serverTimestamp(),
-          });
-          pendingWrites++;
-        } else if (existingDoc.storagePath !== safeStoragePath && safeStoragePath) {
-          batch.update(docRef, {
-            filename: (documentItem.filename || 'Document.pdf').slice(0, 200),
-            icon: documentItem.icon,
-            storagePath: safeStoragePath,
-            totalPages: safeTotalPages,
-            updatedAt: serverTimestamp(),
-          });
-          pendingWrites++;
+          primaryWrites++;
+        } else {
+          const metaChanged =
+            existingDoc.filename !== safeFilename ||
+            existingDoc.icon !== documentItem.icon ||
+            existingDoc.totalPages !== safeTotalPages ||
+            (Boolean(safeStoragePath) && existingDoc.storagePath !== safeStoragePath);
+          const pageChanged = existingDoc.currentPage !== safeCurrentPage;
+
+          if (metaChanged) {
+            primaryBatch.update(docRef, {
+              filename: safeFilename,
+              icon: documentItem.icon,
+              storagePath: safeStoragePath || String(existingDoc.storagePath ?? ''),
+              totalPages: safeTotalPages,
+              updatedAt: serverTimestamp(),
+            });
+            primaryWrites++;
+            if (pageChanged) {
+              secondaryUpdates.push(() =>
+                updateDoc(docRef, {
+                  currentPage: safeCurrentPage,
+                  updatedAt: serverTimestamp(),
+                })
+              );
+            }
+          } else if (pageChanged) {
+            primaryBatch.update(docRef, {
+              currentPage: safeCurrentPage,
+              updatedAt: serverTimestamp(),
+            });
+            primaryWrites++;
+          }
         }
       }
 
@@ -401,60 +459,151 @@ export class FirebaseWorkspaceRepository implements WorkspaceRepository {
         const safeBullets = (card.bullets ?? [])
           .slice(0, 25)
           .map((b) => String(b).slice(0, 500));
+        const nextPosX = clamp(card.x, -10000, 10000);
+        const nextPosY = clamp(card.y, -10000, 10000);
+        const nextWidth = clamp(card.width, 160, 800);
+        const nextBadgeText = (card.badgeText ?? '').slice(0, 120);
+        const nextCategoryLabel = (card.categoryLabel ?? '').slice(0, 80);
+        const nextTitle = (card.title ?? '').slice(0, 200);
+        const nextBody = (card.body ?? '').slice(0, 4000);
+        const nextFooterMeta = (card.footerMeta ?? '').slice(0, 160);
+        const nextHighlightedBorder = Boolean(card.highlightedBorder);
 
         if (!existingNote) {
-          batch.set(noteRef, {
+          primaryBatch.set(noteRef, {
             ownerId: user.uid,
             projectId,
             cardType: card.type,
-            posX: clamp(card.x, -10000, 10000),
-            posY: clamp(card.y, -10000, 10000),
-            width: clamp(card.width, 160, 800),
-            badgeText: (card.badgeText ?? '').slice(0, 120),
+            posX: nextPosX,
+            posY: nextPosY,
+            width: nextWidth,
+            badgeText: nextBadgeText,
             badgeTone: card.badgeTone,
-            categoryLabel: (card.categoryLabel ?? '').slice(0, 80),
-            title: (card.title ?? '').slice(0, 200),
-            body: (card.body ?? '').slice(0, 4000),
+            categoryLabel: nextCategoryLabel,
+            title: nextTitle,
+            body: nextBody,
             bullets: safeBullets,
-            footerMeta: (card.footerMeta ?? '').slice(0, 160),
+            footerMeta: nextFooterMeta,
             sourceDocumentId: card.jumpTarget?.docId
               ? sanitizeId(card.jumpTarget.docId, '')
               : '',
-            sourcePageNumber: clamp(
-              Math.round(card.jumpTarget?.pageNumber ?? 0),
-              0,
-              5000
-            ),
+            sourcePageNumber: clamp(Math.round(card.jumpTarget?.pageNumber ?? 0), 0, 5000),
             sourceParagraphId: card.jumpTarget?.paragraphId
               ? sanitizeId(card.jumpTarget.paragraphId, '')
               : '',
-            highlightedBorder: Boolean(card.highlightedBorder),
+            highlightedBorder: nextHighlightedBorder,
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
           });
-          pendingWrites++;
+          primaryWrites++;
         } else {
-          const nextPosX = clamp(card.x, -10000, 10000);
-          const nextPosY = clamp(card.y, -10000, 10000);
-          const nextWidth = clamp(card.width, 160, 800);
-          if (
+          const geometryChanged =
             existingNote.posX !== nextPosX ||
             existingNote.posY !== nextPosY ||
-            existingNote.width !== nextWidth
-          ) {
-            batch.update(noteRef, {
+            existingNote.width !== nextWidth;
+
+          const contentChanged =
+            (existingNote.badgeText ?? '') !== nextBadgeText ||
+            existingNote.badgeTone !== card.badgeTone ||
+            (existingNote.categoryLabel ?? '') !== nextCategoryLabel ||
+            (existingNote.title ?? '') !== nextTitle ||
+            (existingNote.body ?? '') !== nextBody ||
+            !arraysEqual(existingNote.bullets ?? [], safeBullets) ||
+            (existingNote.footerMeta ?? '') !== nextFooterMeta ||
+            Boolean(existingNote.highlightedBorder) !== nextHighlightedBorder;
+
+          if (geometryChanged) {
+            primaryBatch.update(noteRef, {
               posX: nextPosX,
               posY: nextPosY,
               width: nextWidth,
               updatedAt: serverTimestamp(),
             });
-            pendingWrites++;
+            primaryWrites++;
+          }
+
+          if (contentChanged) {
+            const contentPayload = {
+              badgeText: nextBadgeText,
+              badgeTone: card.badgeTone,
+              categoryLabel: nextCategoryLabel,
+              title: nextTitle,
+              body: nextBody,
+              bullets: safeBullets,
+              footerMeta: nextFooterMeta,
+              highlightedBorder: nextHighlightedBorder,
+              updatedAt: serverTimestamp(),
+            };
+            if (geometryChanged) {
+              // Matches firestore.rules distinct action branches cleanly
+              secondaryUpdates.push(() => updateDoc(noteRef, contentPayload));
+            } else {
+              primaryBatch.update(noteRef, contentPayload);
+              primaryWrites++;
+            }
           }
         }
       }
 
-      if (pendingWrites > 0) {
-        await batch.commit();
+      // Delete note cards that were explicitly removed by the user
+      for (const [existingNoteId] of existingNotesMap) {
+        if (!activeCardIds.has(existingNoteId)) {
+          primaryBatch.delete(doc(db, 'projects', projectId, 'notes', existingNoteId));
+          primaryWrites++;
+        }
+      }
+
+      if (primaryWrites > 0) {
+        await primaryBatch.commit();
+      }
+
+      for (const runUpdate of secondaryUpdates) {
+        await runUpdate();
+      }
+
+      // Phase C: Sync connector links AFTER notes exist (satisfies firestore.rules referential integrity)
+      const linkBatch = writeBatch(db);
+      let linkWrites = 0;
+
+      for (const link of snapshot.matter.links.slice(0, 100)) {
+        const linkId = sanitizeId(link.id, 'link-item');
+        const fromId = sanitizeId(link.fromCardId, '');
+        const toId = sanitizeId(link.toCardId, '');
+        if (!fromId || !toId || fromId === toId) continue;
+        if (!activeCardIds.has(fromId) || !activeCardIds.has(toId)) continue;
+
+        const linkRef = doc(db, 'projects', projectId, 'links', linkId);
+        const existingLink = existingLinksMap.get(linkId);
+        const nextColor = link.color === 'blue' ? 'blue' : 'neutral';
+        const nextDashed = Boolean(link.dashed);
+
+        if (!existingLink) {
+          linkBatch.set(linkRef, {
+            ownerId: user.uid,
+            projectId,
+            fromCardId: fromId,
+            toCardId: toId,
+            color: nextColor,
+            dashed: nextDashed,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          linkWrites++;
+        } else if (
+          existingLink.color !== nextColor ||
+          Boolean(existingLink.dashed) !== nextDashed
+        ) {
+          linkBatch.update(linkRef, {
+            color: nextColor,
+            dashed: nextDashed,
+            updatedAt: serverTimestamp(),
+          });
+          linkWrites++;
+        }
+      }
+
+      if (linkWrites > 0) {
+        await linkBatch.commit();
       }
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, projectPath);
@@ -464,7 +613,7 @@ export class FirebaseWorkspaceRepository implements WorkspaceRepository {
   /**
    * Permanently deletes a document owned by the authenticated user:
    * 1. Verifies ownership against auth.currentUser.uid.
-   * 2. Deletes the PDF object from Firebase Storage (if storagePath is present).
+   * 2. Deletes the PDF binary from the active storage provider (IndexedDB on Spark plan).
    * 3. Deletes Firestore document metadata and any owned annotations for that document.
    */
   async deleteDocumentPermanently(
@@ -480,10 +629,11 @@ export class FirebaseWorkspaceRepository implements WorkspaceRepository {
       throw new Error('Access denied: you can only delete your own documents.');
     }
 
-    // 1. Delete PDF file from Firebase Storage if it exists
+    // 1. Delete PDF binary & any saved edit sessions/edited versions from local IndexedDB
     if (documentItem.storagePath) {
-      await deletePrivatePdf(documentItem.storagePath);
+      await pdfStorageProvider.deletePdf(user.uid, documentItem.storagePath);
     }
+    await pdfEditStorage.deleteDocumentEdits(user.uid, documentItem.id).catch(() => {});
 
     // 2. Delete Firestore metadata & associated owned annotations
     if (!db) return;

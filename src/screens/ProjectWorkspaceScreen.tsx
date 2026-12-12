@@ -130,6 +130,9 @@ export const ProjectWorkspaceScreen: React.FC = () => {
 
       <main className="flex-1 grid grid-cols-12 min-h-0">
         <PdfReaderPanel
+          userId={firebaseStatus.user?.uid ?? null}
+          projectId={store.matter.id}
+          isWorkspaceLoading={store.isHydrating}
           documents={store.matter.documents}
           closedDocuments={store.matter.closedDocuments}
           activeDocId={store.matter.activeDocId}
@@ -140,6 +143,9 @@ export const ProjectWorkspaceScreen: React.FC = () => {
           onSelectDoc={store.selectDocument}
           onOpenAddDoc={() => setActiveDialog('add_doc')}
           onRequestRemoveDoc={handleRequestRemoveDoc}
+          onRenameDoc={store.renameDocument}
+          onAttachLocalPdf={store.attachLocalPdfToDocument}
+          onSyncDocumentPages={store.syncDocumentPages}
           onReopenDocument={store.reopenDocument}
           onChangePage={store.changePage}
           onChangeTool={store.setActiveTool}
@@ -177,6 +183,10 @@ export const ProjectWorkspaceScreen: React.FC = () => {
         firebaseStatus={firebaseStatus}
         pendingRemoveDoc={pendingRemoveDoc}
         onAddDocument={store.addDocument}
+        onSelectDocument={store.selectDocument}
+        onReopenDocument={store.reopenDocument}
+        onRenameDocument={store.renameDocument}
+        onRequestRemoveDoc={handleRequestRemoveDoc}
         onCloseDocumentTab={store.closeDocumentTab}
         onDeleteDocumentPermanently={store.deleteDocumentPermanently}
         onUpdateSettings={store.updateSettings}

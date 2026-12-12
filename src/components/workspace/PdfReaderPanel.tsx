@@ -1,16 +1,35 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { PDFDocumentProxy } from 'pdfjs-dist';
 import {
   AnnotationColor,
   AnnotationStyle,
+  DocumentPage,
   DocumentParagraph,
   LegalDocument,
+  PdfHighlightRect,
   PdfTool,
   TextSpanAnnotation,
 } from '../../types/workspace';
+import {
+  containsDevanagari,
+  OcrRecognizedBlock,
+} from '../../types/pdfEditor';
+import { usePdfEditSession } from '../../hooks/usePdfEditSession';
+import { extractPdfDocumentSummary } from '../../services/pdf/pdfjsRuntime';
+import { isLocalIndexedDbPath, pdfStorageProvider } from '../../services/storage';
 import { DocumentTabs } from '../ui/DocumentTabs';
 import { IconButton } from '../ui/IconButton';
+import { PdfEditSubTool, PdfEditToolbar } from './PdfEditToolbar';
+import {
+  PdfJsDocumentViewer,
+  PdfScrollRequest,
+  PdfSelectionPayload,
+} from './PdfJsDocumentViewer';
 
 interface PdfReaderPanelProps {
+  userId: string | null;
+  projectId: string;
+  isWorkspaceLoading?: boolean;
   documents: LegalDocument[];
   closedDocuments?: LegalDocument[];
   activeDocId: string;
@@ -21,6 +40,14 @@ interface PdfReaderPanelProps {
   onSelectDoc: (docId: string) => void;
   onOpenAddDoc: () => void;
   onRequestRemoveDoc: (doc: LegalDocument) => void;
+  onRenameDoc?: (docId: string, nextFilename: string) => void;
+  onAttachLocalPdf?: (
+    docId: string,
+    storagePath: string,
+    totalPages?: number,
+    pages?: DocumentPage[]
+  ) => void;
+  onSyncDocumentPages?: (docId: string, totalPages: number) => void;
   onReopenDocument?: (docId: string) => void;
   onChangePage: (docId: string, pageNumber: number) => void;
   onChangeTool: (tool: PdfTool) => void;
@@ -55,11 +82,39 @@ interface PdfReaderPanelProps {
 }
 
 interface PendingSelection {
+  pageNumber: number;
   paragraphId: string;
   paragraphNumber: string;
   start: number;
   end: number;
   text: string;
+  rects?: PdfHighlightRect[];
+  estimatedFontSizePt?: number;
+  sampledBackgroundHex?: string;
+}
+
+function computeBoundingBoxFromRects(
+  rects: PdfHighlightRect[] | undefined
+): { x: number; y: number; width: number; height: number } {
+  if (!rects || rects.length === 0) {
+    return { x: 0.1, y: 0.12, width: 0.4, height: 0.04 };
+  }
+  let minX = 1;
+  let minY = 1;
+  let maxX = 0;
+  let maxY = 0;
+  for (const r of rects) {
+    minX = Math.min(minX, r.x);
+    minY = Math.min(minY, r.y);
+    maxX = Math.max(maxX, r.x + r.width);
+    maxY = Math.max(maxY, r.y + r.height);
+  }
+  return {
+    x: Math.max(0.01, minX),
+    y: Math.max(0.01, minY),
+    width: Math.max(0.14, Math.min(0.96 - minX, maxX - minX + 0.02)),
+    height: Math.max(0.024, Math.min(0.96 - minY, maxY - minY + 0.008)),
+  };
 }
 
 function renderAnnotatedText(
@@ -143,6 +198,9 @@ function renderAnnotatedText(
 }
 
 export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
+  userId,
+  projectId,
+  isWorkspaceLoading = false,
   documents,
   closedDocuments = [],
   activeDocId,
@@ -153,6 +211,9 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
   onSelectDoc,
   onOpenAddDoc,
   onRequestRemoveDoc,
+  onRenameDoc,
+  onAttachLocalPdf,
+  onSyncDocumentPages,
   onReopenDocument,
   onChangePage,
   onChangeTool,
@@ -170,7 +231,8 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
     [documents, activeDocId]
   );
 
-  const [zoomPercent, setZoomPercent] = useState(115);
+  const [zoomPercent, setZoomPercent] = useState(110);
+  const [fitToWidth, setFitToWidth] = useState(true);
   const [selectedParagraphId, setSelectedParagraphId] = useState<string>('');
   const [pendingSelection, setPendingSelection] = useState<PendingSelection | null>(null);
   const [showPageMenu, setShowPageMenu] = useState(false);
@@ -178,9 +240,29 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
   const [searchQuery, setSearchQuery] = useState('');
   const [currentStroke, setCurrentStroke] = useState<Array<{ x: number; y: number }>>([]);
   const [isDrawing, setIsDrawing] = useState(false);
+  const [viewOriginalPdf, setViewOriginalPdf] = useState(false);
+  const [pdfScrollRequest, setPdfScrollRequest] = useState<PdfScrollRequest | null>(null);
+  const [focusedPdfPage, setFocusedPdfPage] = useState<number | null>(null);
+  const [editMode, setEditMode] = useState(false);
+  const [editSubTool, setEditSubTool] = useState<PdfEditSubTool>('select_edit');
+  const [previewOriginalOnly, setPreviewOriginalOnly] = useState(false);
+  const [confirmDeleteSelection, setConfirmDeleteSelection] = useState(false);
+  const [confirmDeleteEditId, setConfirmDeleteEditId] = useState<string | null>(null);
+
+  // Local IndexedDB PDF Blob state (passed directly to PDF.js as Uint8Array, never iframe/blob URL)
+  const [localPdfBlob, setLocalPdfBlob] = useState<Blob | null>(null);
+  const [localPdfState, setLocalPdfState] = useState<
+    'idle' | 'loading' | 'ready' | 'missing_on_device' | 'error'
+  >('idle');
+  const [localPdfError, setLocalPdfError] = useState<string | null>(null);
+  const [reattachingPdf, setReattachingPdf] = useState(false);
 
   const pageArticleRef = useRef<HTMLElement | null>(null);
   const paragraphRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const scrollNonceRef = useRef<number>(1);
+  const pdfDocProxyRef = useRef<PDFDocumentProxy | null>(null);
+
+  const pdfEdit = usePdfEditSession(userId, activeDoc?.id ?? null);
 
   const currentPageObj = useMemo(() => {
     if (!activeDoc) return undefined;
@@ -195,19 +277,139 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
     return activeDoc.pages.findIndex((p) => p.pageNumber === currentPageObj.pageNumber);
   }, [activeDoc, currentPageObj]);
 
+  const requestPdfPageScroll = useCallback((pageNumber: number) => {
+    scrollNonceRef.current += 1;
+    setPdfScrollRequest({ pageNumber, nonce: scrollNonceRef.current });
+  }, []);
+
   useEffect(() => {
-    if (focusedParagraphId && paragraphRefs.current[focusedParagraphId]) {
+    if (!focusedParagraphId) return;
+    if (viewOriginalPdf && activeDoc) {
+      requestPdfPageScroll(activeDoc.currentPage);
+      setFocusedPdfPage(activeDoc.currentPage);
+      const timer = window.setTimeout(() => setFocusedPdfPage(null), 1800);
+      return () => window.clearTimeout(timer);
+    }
+    if (paragraphRefs.current[focusedParagraphId]) {
       paragraphRefs.current[focusedParagraphId]?.scrollIntoView({
         behavior: 'smooth',
         block: 'center',
       });
       setSelectedParagraphId(focusedParagraphId);
     }
-  }, [focusedParagraphId, activeDocId, activeDoc?.currentPage]);
+  }, [focusedParagraphId, activeDocId, activeDoc?.currentPage, viewOriginalPdf, requestPdfPageScroll]);
 
   useEffect(() => {
     setPendingSelection(null);
-  }, [activeDocId, activeDoc?.currentPage]);
+    setConfirmDeleteSelection(false);
+    setConfirmDeleteEditId(null);
+    setPreviewOriginalOnly(false);
+  }, [activeDocId]);
+
+  // Load user's local PDF Blob from IndexedDB whenever activeDoc.storagePath or userId changes
+  useEffect(() => {
+    let active = true;
+
+    setLocalPdfError(null);
+
+    if (!userId || !activeDoc?.storagePath) {
+      setLocalPdfBlob(null);
+      setLocalPdfState('idle');
+      setViewOriginalPdf(false);
+      return;
+    }
+
+    if (!isLocalIndexedDbPath(activeDoc.storagePath)) {
+      setLocalPdfBlob(null);
+      setLocalPdfState('missing_on_device');
+      setViewOriginalPdf(false);
+      return;
+    }
+
+    setLocalPdfState('loading');
+    setLocalPdfBlob(null);
+
+    pdfStorageProvider
+      .loadPdfBlob(userId, activeDoc.storagePath)
+      .then((blob) => {
+        if (!active) return;
+        if (!blob) {
+          setLocalPdfState('missing_on_device');
+          setViewOriginalPdf(false);
+          return;
+        }
+        setLocalPdfBlob(blob);
+        setLocalPdfState('ready');
+        setViewOriginalPdf(true);
+      })
+      .catch((err) => {
+        if (!active) return;
+        setLocalPdfState('error');
+        setViewOriginalPdf(false);
+        setLocalPdfError(
+          err instanceof Error ? err.message : 'Unable to load local PDF from browser storage.'
+        );
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [userId, activeDoc?.id, activeDoc?.storagePath]);
+
+  const handleReattachLocalPdf = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !userId || !activeDoc) return;
+
+    setReattachingPdf(true);
+    setLocalPdfError(null);
+    try {
+      const summary = await extractPdfDocumentSummary(file, activeDoc.id, {
+        filename: file.name,
+      });
+      const stored = await pdfStorageProvider.savePdf(userId, projectId, activeDoc.id, file);
+      onAttachLocalPdf?.(activeDoc.id, stored.storagePath, summary.totalPages, summary.pages);
+      setLocalPdfBlob(file);
+      setLocalPdfState('ready');
+      setViewOriginalPdf(true);
+    } catch (err) {
+      setLocalPdfError(
+        err instanceof Error ? err.message : 'Unable to save PDF locally on this device.'
+      );
+    } finally {
+      setReattachingPdf(false);
+    }
+  };
+
+  const handlePdfDocumentLoaded = useCallback(
+    (numPages: number) => {
+      if (!activeDoc) return;
+      onSyncDocumentPages?.(activeDoc.id, numPages);
+    },
+    [activeDoc, onSyncDocumentPages]
+  );
+
+  const handlePdfVisiblePageChange = useCallback(
+    (pageNumber: number) => {
+      if (!activeDoc || activeDoc.currentPage === pageNumber) return;
+      onChangePage(activeDoc.id, pageNumber);
+    },
+    [activeDoc, onChangePage]
+  );
+
+  const handleComputedFitZoom = useCallback((percent: number) => {
+    setZoomPercent((prev) => (Math.abs(prev - percent) > 1 ? percent : prev));
+  }, []);
+
+  const handlePdfDocReady = useCallback(
+    (doc: PDFDocumentProxy | null) => {
+      pdfDocProxyRef.current = doc;
+      if (doc) {
+        void pdfEdit.analyzeDocumentForScans(doc);
+      }
+    },
+    [pdfEdit.analyzeDocumentForScans]
+  );
 
   const searchMatches = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -235,9 +437,26 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
           onSelectDoc={onSelectDoc}
           onAddDoc={onOpenAddDoc}
           onRequestRemoveDoc={onRequestRemoveDoc}
+          onRenameDoc={onRenameDoc}
         />
 
         <div className="flex-1 p-gutter-md sm:p-gutter-lg overflow-y-auto flex items-center justify-center">
+          {isWorkspaceLoading ? (
+            <div className="w-full max-w-md bg-surface-container-lowest border border-outline-variant rounded-lg p-6 sm:p-8 shadow-[0_2px_10px_rgba(0,32,70,0.05)] flex flex-col items-center text-center gap-3">
+              <span
+                className="material-symbols-outlined text-[24px] text-primary animate-spin"
+                aria-hidden="true"
+              >
+                progress_activity
+              </span>
+              <span className="font-title text-title-sm text-primary">
+                Loading your document library...
+              </span>
+              <span className="font-body text-body-sm text-on-surface-variant">
+                Restoring synced workspace metadata and local PDFs on this device.
+              </span>
+            </div>
+          ) : (
           <div className="w-full max-w-md bg-surface-container-lowest border border-outline-variant rounded-lg p-6 sm:p-8 shadow-[0_2px_10px_rgba(0,32,70,0.05)] flex flex-col items-center text-center gap-4">
             <div className="w-12 h-12 rounded bg-surface-container-low border border-outline-variant text-primary flex items-center justify-center">
               <span className="material-symbols-outlined text-[24px]" aria-hidden="true">
@@ -266,6 +485,10 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
               </span>
               <span>Upload PDF</span>
             </button>
+
+            <p className="font-mono text-mono-sm text-on-surface-variant/90 leading-relaxed">
+              PDF files are stored locally in this browser (IndexedDB) and do not automatically sync across devices. Your notes, canvas, and metadata sync with your account.
+            </p>
 
             {closedDocuments.length > 0 && (
               <div className="w-full border-t border-outline-variant/70 pt-4 mt-1 text-left flex flex-col gap-2">
@@ -313,10 +536,15 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
               </div>
             )}
           </div>
+          )}
         </div>
       </section>
     );
   }
+
+  const isPdfCanvasMode = Boolean(
+    viewOriginalPdf && localPdfState === 'ready' && localPdfBlob
+  );
 
   const handleParagraphMouseUp = (paragraph: DocumentParagraph) => {
     if (activeTool === 'draw') return;
@@ -344,8 +572,10 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
             : activeTool === 'underline'
             ? 'blue'
             : activeColor,
+        selectedText,
       });
       setPendingSelection({
+        pageNumber: currentPageObj.pageNumber,
         paragraphId: paragraph.id,
         paragraphNumber: paragraph.number,
         start,
@@ -355,6 +585,7 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
       sel.removeAllRanges();
     } else {
       setPendingSelection({
+        pageNumber: currentPageObj.pageNumber,
         paragraphId: paragraph.id,
         paragraphNumber: paragraph.number,
         start,
@@ -364,16 +595,246 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
     }
   };
 
+  const handlePdfCanvasTextSelected = (selection: PdfSelectionPayload) => {
+    const pageMeta = activeDoc.pages.find((p) => p.pageNumber === selection.pageNumber);
+    const matchingParagraph =
+      pageMeta?.paragraphs.find((p) =>
+        p.text.toLowerCase().includes(selection.text.slice(0, 48).toLowerCase())
+      ) ?? pageMeta?.paragraphs[0];
+
+    const paragraphId = matchingParagraph?.id ?? `${activeDoc.id}-p${selection.pageNumber}-para-1`;
+    const paragraphNumber = matchingParagraph?.number ?? `${selection.pageNumber}.1`;
+
+    let start = 0;
+    let end = selection.text.length;
+    if (matchingParagraph) {
+      const idx = matchingParagraph.text
+        .toLowerCase()
+        .indexOf(selection.text.slice(0, 48).toLowerCase());
+      if (idx >= 0) {
+        start = idx;
+        end = Math.min(matchingParagraph.text.length, idx + selection.text.length);
+      } else {
+        end = Math.min(matchingParagraph.text.length, selection.text.length);
+      }
+    }
+
+    if (
+      !editMode &&
+      (activeTool === 'highlight' || activeTool === 'underline' || activeTool === 'strikeout')
+    ) {
+      const style: AnnotationStyle = activeTool;
+      onAddAnnotation(activeDoc.id, selection.pageNumber, paragraphId, {
+        start,
+        end,
+        style,
+        color:
+          activeTool === 'strikeout'
+            ? 'rose'
+            : activeTool === 'underline'
+            ? 'blue'
+            : activeColor,
+        rects: selection.rects,
+        selectedText: selection.text,
+      });
+    }
+
+    setConfirmDeleteSelection(false);
+    setPendingSelection({
+      pageNumber: selection.pageNumber,
+      paragraphId,
+      paragraphNumber,
+      start,
+      end,
+      text: selection.text,
+      rects: selection.rects,
+      estimatedFontSizePt: selection.estimatedFontSizePt,
+      sampledBackgroundHex: selection.sampledBackgroundHex,
+    });
+  };
+
+  const handleStartEditSelectedText = () => {
+    if (!pendingSelection) return;
+    const box = computeBoundingBoxFromRects(pendingSelection.rects);
+    const hasDevanagari = containsDevanagari(pendingSelection.text);
+    const fontFamily = hasDevanagari
+      ? pdfEdit.formattingDefaults.fontFamily === 'serif' ||
+        pdfEdit.formattingDefaults.fontFamily === 'noto_serif_devanagari'
+        ? 'noto_serif_devanagari'
+        : 'noto_sans_devanagari'
+      : pdfEdit.formattingDefaults.fontFamily;
+
+    setEditMode(true);
+    setEditSubTool('select_edit');
+    setPreviewOriginalOnly(false);
+
+    pdfEdit.addEditOperation({
+      kind: 'replace',
+      pageNumber: pendingSelection.pageNumber,
+      x: box.x,
+      y: box.y,
+      width: Math.max(0.24, box.width),
+      height: box.height,
+      maskRects: pendingSelection.rects,
+      backgroundColor: pendingSelection.sampledBackgroundHex || '#FFFFFF',
+      originalText: pendingSelection.text,
+      text: pendingSelection.text,
+      fontFamily,
+      fontSize: pendingSelection.estimatedFontSizePt ?? pdfEdit.formattingDefaults.fontSize,
+      bold: pdfEdit.formattingDefaults.bold,
+      italic: pdfEdit.formattingDefaults.italic,
+      underline: pdfEdit.formattingDefaults.underline,
+      color: pdfEdit.formattingDefaults.color,
+      align: pdfEdit.formattingDefaults.align,
+      lineHeight: 1.25,
+    });
+
+    window.getSelection()?.removeAllRanges();
+    setPendingSelection(null);
+    setConfirmDeleteSelection(false);
+  };
+
+  const handleConfirmDeleteSelectedText = () => {
+    if (!pendingSelection) return;
+    const box = computeBoundingBoxFromRects(pendingSelection.rects);
+
+    setEditMode(true);
+    setEditSubTool('select_edit');
+    setPreviewOriginalOnly(false);
+
+    pdfEdit.addEditOperation({
+      kind: 'delete',
+      pageNumber: pendingSelection.pageNumber,
+      x: box.x,
+      y: box.y,
+      width: box.width,
+      height: box.height,
+      maskRects: pendingSelection.rects,
+      backgroundColor: pendingSelection.sampledBackgroundHex || '#FFFFFF',
+      originalText: pendingSelection.text,
+      text: '',
+      fontFamily: pdfEdit.formattingDefaults.fontFamily,
+      fontSize: pendingSelection.estimatedFontSizePt ?? pdfEdit.formattingDefaults.fontSize,
+      bold: false,
+      italic: false,
+      underline: false,
+      color: pdfEdit.formattingDefaults.color,
+      align: 'left',
+      lineHeight: 1.25,
+    });
+
+    window.getSelection()?.removeAllRanges();
+    setPendingSelection(null);
+    setConfirmDeleteSelection(false);
+  };
+
+  const handleClickAddTextAt = (pageNumber: number, x: number, y: number) => {
+    setPreviewOriginalOnly(false);
+    pdfEdit.addEditOperation({
+      kind: 'add',
+      pageNumber,
+      x,
+      y,
+      width: Math.min(0.45, Math.max(0.22, 0.96 - x)),
+      height: 0.04,
+      backgroundColor: '#FFFFFF',
+      text: '',
+      fontFamily: pdfEdit.formattingDefaults.fontFamily,
+      fontSize: pdfEdit.formattingDefaults.fontSize,
+      bold: pdfEdit.formattingDefaults.bold,
+      italic: pdfEdit.formattingDefaults.italic,
+      underline: pdfEdit.formattingDefaults.underline,
+      color: pdfEdit.formattingDefaults.color,
+      align: pdfEdit.formattingDefaults.align,
+      lineHeight: 1.25,
+    });
+    setEditSubTool('select_edit');
+  };
+
+  const handleClickOcrBlock = (block: OcrRecognizedBlock, sampledBackgroundHex?: string) => {
+    setPreviewOriginalOnly(false);
+    const hasDevanagari = containsDevanagari(block.text);
+    const estimatedPt = Math.max(9, Math.min(28, Math.round(block.height * 792 * 0.78)));
+
+    pdfEdit.addEditOperation({
+      kind: 'ocr_replace',
+      pageNumber: block.pageNumber,
+      x: block.x,
+      y: block.y,
+      width: Math.max(0.22, block.width + 0.03),
+      height: Math.max(0.024, block.height),
+      maskRects: [{ x: block.x, y: block.y, width: block.width, height: block.height }],
+      backgroundColor: sampledBackgroundHex || '#FFFFFF',
+      originalText: block.text,
+      text: block.text,
+      fontFamily: hasDevanagari ? 'noto_sans_devanagari' : pdfEdit.formattingDefaults.fontFamily,
+      fontSize: estimatedPt,
+      bold: pdfEdit.formattingDefaults.bold,
+      italic: pdfEdit.formattingDefaults.italic,
+      underline: pdfEdit.formattingDefaults.underline,
+      color: pdfEdit.formattingDefaults.color,
+      align: pdfEdit.formattingDefaults.align,
+      lineHeight: 1.25,
+      sourceOcrBlockId: block.id,
+    });
+  };
+
+  const handleNudgeSelectedEdit = (dx: number, dy: number) => {
+    const sel = pdfEdit.selectedEdit;
+    if (!sel) return;
+    pdfEdit.updateEditOperation(
+      sel.id,
+      {
+        x: Math.max(0, Math.min(0.95, sel.x + dx)),
+        y: Math.max(0, Math.min(0.95, sel.y + dy)),
+      },
+      true
+    );
+  };
+
+  const activePageNumber = isPdfCanvasMode
+    ? Math.max(1, Math.min(activeDoc.totalPages, activeDoc.currentPage))
+    : currentPageObj.pageNumber;
+
+  const canGoPrevPage = isPdfCanvasMode ? activePageNumber > 1 : currentPageIdx > 0;
+  const canGoNextPage = isPdfCanvasMode
+    ? activePageNumber < activeDoc.totalPages
+    : currentPageIdx < activeDoc.pages.length - 1;
+
   const handlePrevPage = () => {
+    if (isPdfCanvasMode) {
+      if (activePageNumber > 1) {
+        const nextPage = activePageNumber - 1;
+        onChangePage(activeDoc.id, nextPage);
+        requestPdfPageScroll(nextPage);
+      }
+      return;
+    }
     if (currentPageIdx > 0) {
       onChangePage(activeDoc.id, activeDoc.pages[currentPageIdx - 1].pageNumber);
     }
   };
 
   const handleNextPage = () => {
+    if (isPdfCanvasMode) {
+      if (activePageNumber < activeDoc.totalPages) {
+        const nextPage = activePageNumber + 1;
+        onChangePage(activeDoc.id, nextPage);
+        requestPdfPageScroll(nextPage);
+      }
+      return;
+    }
     if (currentPageIdx < activeDoc.pages.length - 1) {
       onChangePage(activeDoc.id, activeDoc.pages[currentPageIdx + 1].pageNumber);
     }
+  };
+
+  const handleJumpToPageNumber = (pageNumber: number) => {
+    onChangePage(activeDoc.id, pageNumber);
+    if (isPdfCanvasMode) {
+      requestPdfPageScroll(pageNumber);
+    }
+    setShowPageMenu(false);
   };
 
   const handleDrawPointerDown = (e: React.PointerEvent<SVGSVGElement>) => {
@@ -404,13 +865,19 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
   };
 
   const pageStrokes = activeDoc.strokes.filter(
-    (s) => s.pageNumber === currentPageObj.pageNumber
+    (s) => s.pageNumber === activePageNumber
   );
   const currentScale = zoomPercent / 115;
 
   const activeParagraph =
     currentPageObj.paragraphs.find((p) => p.id === selectedParagraphId) ??
     currentPageObj.paragraphs[0];
+
+  const isCurrentPdfPageBookmarked = Boolean(
+    activeDoc.pages
+      .find((p) => p.pageNumber === activePageNumber)
+      ?.paragraphs.some((p) => p.bookmarked)
+  );
 
   return (
     <section
@@ -424,6 +891,7 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
         onSelectDoc={onSelectDoc}
         onAddDoc={onOpenAddDoc}
         onRequestRemoveDoc={onRequestRemoveDoc}
+        onRenameDoc={onRenameDoc}
       />
 
       {/* PDF Controls & Annotation Toolbar */}
@@ -434,10 +902,10 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
             <button
               type="button"
               onClick={handlePrevPage}
-              disabled={currentPageIdx <= 0}
+              disabled={!canGoPrevPage}
               aria-label="Previous page"
               className={`inline-flex items-center ${
-                currentPageIdx > 0
+                canGoPrevPage
                   ? 'text-on-surface-variant hover:text-primary cursor-pointer'
                   : 'text-outline-variant cursor-not-allowed'
               }`}
@@ -448,17 +916,17 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
               type="button"
               onClick={() => setShowPageMenu((prev) => !prev)}
               className="font-mono text-mono-sm text-on-surface tabular-nums px-0.5 hover:text-accent-blue cursor-pointer whitespace-nowrap"
-              title="Jump to indexed page"
+              title="Jump to page"
             >
-              p. {currentPageObj.pageNumber} / {activeDoc.totalPages}
+              p. {activePageNumber} / {activeDoc.totalPages}
             </button>
             <button
               type="button"
               onClick={handleNextPage}
-              disabled={currentPageIdx >= activeDoc.pages.length - 1}
+              disabled={!canGoNextPage}
               aria-label="Next page"
               className={`inline-flex items-center ${
-                currentPageIdx < activeDoc.pages.length - 1
+                canGoNextPage
                   ? 'text-on-surface-variant hover:text-primary cursor-pointer'
                   : 'text-outline-variant cursor-not-allowed'
               }`}
@@ -467,28 +935,55 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
             </button>
 
             {showPageMenu && (
-              <div className="absolute top-full left-0 mt-1 w-48 bg-surface-container-lowest border border-outline-variant rounded shadow-lg py-1 z-30">
+              <div className="absolute top-full left-0 mt-1 w-48 max-h-64 overflow-y-auto bg-surface-container-lowest border border-outline-variant rounded shadow-lg py-1 z-30">
                 <div className="px-3 py-1 font-label text-label-sm text-on-surface-variant border-b border-surface-container">
-                  Indexed Pages
+                  {isPdfCanvasMode ? `All Pages (${activeDoc.totalPages})` : 'Indexed Pages'}
                 </div>
-                {activeDoc.pages.map((p) => (
-                  <button
-                    key={p.pageNumber}
-                    type="button"
-                    onClick={() => {
-                      onChangePage(activeDoc.id, p.pageNumber);
-                      setShowPageMenu(false);
-                    }}
-                    className={`w-full text-left px-3 py-1.5 font-mono text-mono-sm flex items-center justify-between hover:bg-surface-container-low cursor-pointer ${
-                      p.pageNumber === currentPageObj.pageNumber
-                        ? 'text-accent-blue font-semibold bg-accent-blue-soft/60'
-                        : 'text-on-surface'
-                    }`}
-                  >
-                    <span>Page {p.pageNumber}</span>
-                    <span className="text-on-surface-variant">{p.paragraphs.length} paras</span>
-                  </button>
-                ))}
+                {isPdfCanvasMode
+                  ? Array.from({ length: activeDoc.totalPages }, (_, idx) => idx + 1).map(
+                      (pageNum) => {
+                        const meta = activeDoc.pages.find((p) => p.pageNumber === pageNum);
+                        const hasBookmark = Boolean(meta?.paragraphs.some((p) => p.bookmarked));
+                        return (
+                          <button
+                            key={pageNum}
+                            type="button"
+                            onClick={() => handleJumpToPageNumber(pageNum)}
+                            className={`w-full text-left px-3 py-1.5 font-mono text-mono-sm flex items-center justify-between hover:bg-surface-container-low cursor-pointer ${
+                              pageNum === activePageNumber
+                                ? 'text-accent-blue font-semibold bg-accent-blue-soft/60'
+                                : 'text-on-surface'
+                            }`}
+                          >
+                            <span>Page {pageNum}</span>
+                            {hasBookmark && (
+                              <span
+                                className="material-symbols-outlined text-[14px] text-accent-blue"
+                                style={{ fontVariationSettings: "'FILL' 1" }}
+                                aria-hidden="true"
+                              >
+                                bookmark
+                              </span>
+                            )}
+                          </button>
+                        );
+                      }
+                    )
+                  : activeDoc.pages.map((p) => (
+                      <button
+                        key={p.pageNumber}
+                        type="button"
+                        onClick={() => handleJumpToPageNumber(p.pageNumber)}
+                        className={`w-full text-left px-3 py-1.5 font-mono text-mono-sm flex items-center justify-between hover:bg-surface-container-low cursor-pointer ${
+                          p.pageNumber === currentPageObj.pageNumber
+                            ? 'text-accent-blue font-semibold bg-accent-blue-soft/60'
+                            : 'text-on-surface'
+                        }`}
+                      >
+                        <span>Page {p.pageNumber}</span>
+                        <span className="text-on-surface-variant">{p.paragraphs.length} paras</span>
+                      </button>
+                    ))}
               </div>
             )}
           </div>
@@ -496,8 +991,12 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
           <div className="flex items-center gap-gutter-xs bg-surface-container-low px-gutter-sm py-gutter-xs rounded border border-outline-variant">
             <button
               type="button"
-              onClick={() => setZoomPercent((z) => Math.max(75, z - 10))}
+              onClick={() => {
+                setFitToWidth(false);
+                setZoomPercent((z) => Math.max(50, z - 15));
+              }}
               aria-label="Zoom out"
+              title="Zoom out"
               className="text-on-surface-variant hover:text-primary cursor-pointer inline-flex items-center"
             >
               <span className="material-symbols-outlined text-[16px]">zoom_out</span>
@@ -507,12 +1006,35 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
             </span>
             <button
               type="button"
-              onClick={() => setZoomPercent((z) => Math.min(150, z + 10))}
+              onClick={() => {
+                setFitToWidth(false);
+                setZoomPercent((z) => Math.min(250, z + 15));
+              }}
               aria-label="Zoom in"
+              title="Zoom in"
               className="text-on-surface-variant hover:text-primary cursor-pointer inline-flex items-center"
             >
               <span className="material-symbols-outlined text-[16px]">zoom_in</span>
             </button>
+            {isPdfCanvasMode && (
+              <>
+                <div className="h-3.5 w-px bg-outline-variant mx-0.5" />
+                <button
+                  type="button"
+                  onClick={() => setFitToWidth((prev) => !prev)}
+                  aria-label="Fit to width"
+                  title={fitToWidth ? 'Fit to width active' : 'Fit page to reader width'}
+                  className={`inline-flex items-center gap-0.5 px-1 rounded font-label text-label-sm cursor-pointer transition-colors ${
+                    fitToWidth
+                      ? 'bg-accent-blue-soft text-accent-blue'
+                      : 'text-on-surface-variant hover:text-primary'
+                  }`}
+                >
+                  <span className="material-symbols-outlined text-[15px]">fit_width</span>
+                  <span className="hidden sm:inline">Fit</span>
+                </button>
+              </>
+            )}
           </div>
         </div>
 
@@ -564,7 +1086,7 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
           {pageStrokes.length > 0 && (
             <button
               type="button"
-              onClick={() => onClearStrokes(activeDoc.id, currentPageObj.pageNumber)}
+              onClick={() => onClearStrokes(activeDoc.id, activePageNumber)}
               title="Clear ink drawings on this page"
               className="px-2 py-1 text-label-sm font-label text-error hover:bg-error-container/50 rounded cursor-pointer whitespace-nowrap"
             >
@@ -577,16 +1099,29 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
           <IconButton
             icon="bookmark"
             size="sm"
-            filledIcon={Boolean(activeParagraph?.bookmarked)}
-            aria-label="Bookmark paragraph"
+            filledIcon={
+              isPdfCanvasMode ? isCurrentPdfPageBookmarked : Boolean(activeParagraph?.bookmarked)
+            }
+            aria-label={isPdfCanvasMode ? `Bookmark page ${activePageNumber}` : 'Bookmark paragraph'}
             title={
-              activeParagraph
+              isPdfCanvasMode
+                ? `Toggle bookmark on Page ${activePageNumber}`
+                : activeParagraph
                 ? `Toggle bookmark on Para ${activeParagraph.number}`
                 : 'Bookmark paragraph'
             }
-            className={activeParagraph?.bookmarked ? 'text-primary' : ''}
+            className={
+              (isPdfCanvasMode ? isCurrentPdfPageBookmarked : activeParagraph?.bookmarked)
+                ? 'text-primary'
+                : ''
+            }
             onClick={() => {
-              if (activeParagraph) {
+              if (isPdfCanvasMode) {
+                const pageMeta = activeDoc.pages.find((p) => p.pageNumber === activePageNumber);
+                const targetParaId =
+                  pageMeta?.paragraphs[0]?.id ?? `${activeDoc.id}-p${activePageNumber}-para-1`;
+                onToggleBookmark(activeDoc.id, activePageNumber, targetParaId);
+              } else if (activeParagraph) {
                 onToggleBookmark(activeDoc.id, currentPageObj.pageNumber, activeParagraph.id);
               }
             }}
@@ -600,8 +1135,299 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
             title="Search in PDF"
             onClick={() => setSearchOpen((prev) => !prev)}
           />
+
+          {localPdfState === 'loading' && (
+            <span className="ml-1 inline-flex items-center gap-1 px-2 py-1 rounded bg-surface-container-low border border-outline-variant font-mono text-mono-sm text-on-surface-variant whitespace-nowrap">
+              <span
+                className="material-symbols-outlined text-[14px] animate-spin"
+                aria-hidden="true"
+              >
+                progress_activity
+              </span>
+              <span>Loading PDF...</span>
+            </span>
+          )}
+
+          {localPdfState === 'ready' && localPdfBlob && (
+            <>
+              <div className="h-5 w-px bg-outline-variant mx-gutter-xs" />
+
+              {/* Edit Mode Toggle */}
+              <button
+                type="button"
+                onClick={() => {
+                  if (!viewOriginalPdf) setViewOriginalPdf(true);
+                  setEditMode((prev) => !prev);
+                  setPreviewOriginalOnly(false);
+                }}
+                title={
+                  editMode
+                    ? 'Exit Edit Mode and return to Reading Mode'
+                    : 'Enter Edit Mode to modify text, add text, run OCR, or export edited PDF'
+                }
+                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded border font-label text-label-sm cursor-pointer whitespace-nowrap transition-colors ${
+                  editMode
+                    ? 'bg-primary border-primary text-on-primary'
+                    : 'bg-surface-container-low border-outline-variant text-primary hover:border-primary'
+                }`}
+              >
+                <span className="material-symbols-outlined text-[15px]" aria-hidden="true">
+                  {editMode ? 'check_circle' : 'edit_document'}
+                </span>
+                <span>{editMode ? 'Editing PDF' : 'Edit Mode'}</span>
+              </button>
+
+              {/* Always-Accessible Download Edited PDF Button */}
+              {!editMode && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (localPdfBlob) {
+                      void pdfEdit.downloadEditedPdf(localPdfBlob, activeDoc.filename);
+                    }
+                  }}
+                  disabled={pdfEdit.exportingPdf || pdfEdit.savingChanges}
+                  title="Download complete PDF with all saved text edits (original PDF preserved)"
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-primary text-on-primary hover:bg-primary-container font-label text-label-sm cursor-pointer whitespace-nowrap disabled:opacity-50"
+                >
+                  <span className="material-symbols-outlined text-[15px]" aria-hidden="true">
+                    {pdfEdit.exportingPdf ? 'progress_activity' : 'download'}
+                  </span>
+                  <span>
+                    {pdfEdit.exportingPdf ? 'Exporting...' : 'Download Edited PDF'}
+                  </span>
+                </button>
+              )}
+
+              {/* Preview Original Toggle when edits exist in Reading Mode */}
+              {!editMode && pdfEdit.edits.length > 0 && viewOriginalPdf && (
+                <button
+                  type="button"
+                  onClick={() => setPreviewOriginalOnly((prev) => !prev)}
+                  title="Compare original unmodified PDF with your edited version"
+                  className={`px-2 py-1 rounded border font-label text-label-sm cursor-pointer whitespace-nowrap transition-colors ${
+                    previewOriginalOnly
+                      ? 'bg-warning-container/70 border-warning/40 text-warning'
+                      : 'bg-surface-container-low border-outline-variant text-on-surface-variant hover:text-primary'
+                  }`}
+                >
+                  {previewOriginalOnly ? 'Viewing Original' : 'Show Original'}
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() => {
+                  setEditMode(false);
+                  setViewOriginalPdf((prev) => !prev);
+                }}
+                title="Switch between rendered PDF pages and structured Annotated View"
+                className={`ml-0.5 px-2 py-1 rounded border font-label text-label-sm cursor-pointer whitespace-nowrap transition-colors ${
+                  viewOriginalPdf
+                    ? 'bg-accent-blue-soft border-accent-blue text-accent-blue'
+                    : 'bg-surface-container-low border-outline-variant text-on-surface-variant hover:text-primary'
+                }`}
+              >
+                {viewOriginalPdf ? 'Annotated View' : 'PDF View'}
+              </button>
+            </>
+          )}
         </div>
       </div>
+
+      {/* PDF Text Editing & Formatting Toolbar (visible in Edit Mode) */}
+      {isPdfCanvasMode && localPdfBlob && editMode && (
+        <PdfEditToolbar
+          activeSubTool={editSubTool}
+          onChangeSubTool={setEditSubTool}
+          activePageNumber={activePageNumber}
+          isCurrentPageScanned={pdfEdit.scannedPages.includes(activePageNumber)}
+          ocrBlockCountOnPage={(pdfEdit.ocrBlocksByPage[activePageNumber] ?? []).length}
+          selectedEdit={pdfEdit.selectedEdit}
+          formattingDefaults={pdfEdit.formattingDefaults}
+          onUpdateFormatting={pdfEdit.updateFormatting}
+          onNudgeSelectedEdit={handleNudgeSelectedEdit}
+          onRequestDeleteSelectedEdit={() => {
+            if (pdfEdit.selectedEditId) {
+              setConfirmDeleteEditId(pdfEdit.selectedEditId);
+            }
+          }}
+          canUndoEdit={pdfEdit.canUndoEdit}
+          canRedoEdit={pdfEdit.canRedoEdit}
+          onUndoEdit={pdfEdit.undoEdit}
+          onRedoEdit={pdfEdit.redoEdit}
+          editCount={pdfEdit.edits.length}
+          hasUnsavedChanges={pdfEdit.hasUnsavedChanges}
+          lastSavedAt={pdfEdit.lastSavedAt}
+          savingChanges={pdfEdit.savingChanges}
+          exportingPdf={pdfEdit.exportingPdf}
+          exportProgress={pdfEdit.exportProgress}
+          onSaveChanges={() => {
+            void pdfEdit.saveChanges(localPdfBlob, activeDoc.filename);
+          }}
+          onDownloadEditedPdf={() => {
+            void pdfEdit.downloadEditedPdf(localPdfBlob, activeDoc.filename);
+          }}
+          onRevertAllEdits={() => {
+            void pdfEdit.clearAllEdits();
+          }}
+          ocrLanguage={pdfEdit.ocrLanguage}
+          onChangeOcrLanguage={pdfEdit.setOcrLanguage}
+          ocrBusy={pdfEdit.ocrBusy}
+          ocrProgress={pdfEdit.ocrProgress}
+          onRunPageOcr={() => {
+            if (pdfDocProxyRef.current) {
+              void pdfEdit.runPageOcr(pdfDocProxyRef.current, activePageNumber);
+            }
+          }}
+          onExitEditMode={() => {
+            setEditMode(false);
+            pdfEdit.setSelectedEditId(null);
+          }}
+        />
+      )}
+
+      {/* Confirmation Bar before Removing an Existing Text Edit */}
+      {confirmDeleteEditId && (
+        <div
+          role="alertdialog"
+          aria-label="Confirm remove text edit"
+          className="bg-error-container/70 border-b border-error/35 px-gutter-md py-2 flex flex-wrap items-center justify-between gap-2 shrink-0"
+        >
+          <span className="text-body-sm text-error font-medium">
+            Remove this text edit from page {pdfEdit.selectedEdit?.pageNumber ?? activePageNumber}?
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                pdfEdit.removeEditOperation(confirmDeleteEditId);
+                setConfirmDeleteEditId(null);
+              }}
+              className="px-3 py-1 rounded bg-error text-white font-label text-label-sm cursor-pointer"
+            >
+              Confirm Remove
+            </button>
+            <button
+              type="button"
+              onClick={() => setConfirmDeleteEditId(null)}
+              className="px-3 py-1 rounded border border-outline-variant bg-surface-container-lowest text-on-surface font-label text-label-sm cursor-pointer"
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Scanned Page Alert Banner in Reading Mode */}
+      {isPdfCanvasMode &&
+        !editMode &&
+        pdfEdit.scannedPages.includes(activePageNumber) && (
+          <div className="bg-warning-container/60 border-b border-warning/30 px-gutter-md py-1.5 flex flex-wrap items-center justify-between gap-2 shrink-0">
+            <div className="flex items-center gap-2 text-body-sm text-on-surface">
+              <span className="material-symbols-outlined text-[16px] text-warning" aria-hidden="true">
+                document_scanner
+              </span>
+              <span>
+                Page {activePageNumber} is a scanned/image page. Run OCR in Edit Mode to recognize and edit Marathi, Hindi, or English text.
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setEditMode(true)}
+              className="px-2.5 py-1 rounded bg-primary text-on-primary font-label text-label-sm hover:bg-primary-container cursor-pointer shrink-0"
+            >
+              Open Edit Mode & OCR
+            </button>
+          </div>
+        )}
+
+      {/* PDF Export / Save / OCR Feedback Banners */}
+      {(pdfEdit.editError || pdfEdit.ocrError) && (
+        <div
+          role="alert"
+          className="bg-error-container/55 border-b border-error/30 px-gutter-md py-2 text-body-sm text-error flex items-center justify-between gap-2 shrink-0"
+        >
+          <span>{pdfEdit.editError || pdfEdit.ocrError}</span>
+          <button
+            type="button"
+            onClick={() => {
+              pdfEdit.clearEditFeedback();
+              pdfEdit.clearOcrError();
+            }}
+            aria-label="Dismiss error"
+            className="text-error hover:opacity-75 cursor-pointer"
+          >
+            <span className="material-symbols-outlined text-[16px]">close</span>
+          </button>
+        </div>
+      )}
+
+      {pdfEdit.editNotice && !pdfEdit.editError && (
+        <div
+          role="status"
+          className="bg-success-container/65 border-b border-success/30 px-gutter-md py-1.5 text-body-sm text-success flex items-center justify-between gap-2 shrink-0"
+        >
+          <span className="inline-flex items-center gap-1.5">
+            <span className="material-symbols-outlined text-[15px]" aria-hidden="true">
+              check_circle
+            </span>
+            {pdfEdit.editNotice}
+          </span>
+          <button
+            type="button"
+            onClick={pdfEdit.clearEditFeedback}
+            aria-label="Dismiss notice"
+            className="text-success hover:opacity-75 cursor-pointer"
+          >
+            <span className="material-symbols-outlined text-[16px]">close</span>
+          </button>
+        </div>
+      )}
+
+      {/* Local-Only Device Sync Notice when PDF binary is missing on this device */}
+      {localPdfState === 'missing_on_device' && activeDoc.storagePath && (
+        <div className="bg-warning-container/60 border-b border-warning/30 px-gutter-md py-2 flex flex-wrap items-center justify-between gap-2 shrink-0">
+          <div className="flex items-center gap-2 min-w-0 flex-1 text-on-surface text-body-sm">
+            <span
+              className="material-symbols-outlined text-[16px] text-warning shrink-0"
+              aria-hidden="true"
+            >
+              devices
+            </span>
+            <span>
+              <strong>Local PDF not on this device.</strong> Local PDFs do not automatically sync across devices; your metadata and notes remain synced.
+            </span>
+          </div>
+          <label className="px-2.5 py-1 rounded bg-surface-container-lowest border border-outline-variant font-label text-label-sm text-primary hover:bg-surface-container cursor-pointer shrink-0">
+            {reattachingPdf ? 'Saving locally...' : 'Attach PDF on This Device'}
+            <input
+              type="file"
+              accept=".pdf,application/pdf"
+              disabled={reattachingPdf}
+              onChange={handleReattachLocalPdf}
+              className="hidden"
+            />
+          </label>
+        </div>
+      )}
+
+      {localPdfError && (
+        <div
+          role="alert"
+          className="bg-error-container/50 border-b border-error/30 px-gutter-md py-2 text-body-sm text-error flex items-center justify-between gap-2 shrink-0"
+        >
+          <span>{localPdfError}</span>
+          <button
+            type="button"
+            onClick={() => setLocalPdfError(null)}
+            aria-label="Dismiss PDF storage error"
+            className="text-error hover:opacity-75 cursor-pointer"
+          >
+            <span className="material-symbols-outlined text-[16px]">close</span>
+          </button>
+        </div>
+      )}
 
       {/* Inline PDF Search Bar */}
       {searchOpen && (
@@ -631,13 +1457,17 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
                 type="button"
                 onClick={() => {
                   onChangePage(activeDoc.id, m.pageNumber);
-                  setSelectedParagraphId(m.paragraphId);
-                  setTimeout(() => {
-                    paragraphRefs.current[m.paragraphId]?.scrollIntoView({
-                      behavior: 'smooth',
-                      block: 'center',
-                    });
-                  }, 50);
+                  if (isPdfCanvasMode) {
+                    requestPdfPageScroll(m.pageNumber);
+                  } else {
+                    setSelectedParagraphId(m.paragraphId);
+                    setTimeout(() => {
+                      paragraphRefs.current[m.paragraphId]?.scrollIntoView({
+                        behavior: 'smooth',
+                        block: 'center',
+                      });
+                    }, 50);
+                  }
                 }}
                 className="px-2 py-0.5 rounded bg-accent-blue-soft text-accent-blue font-mono text-mono-sm hover:underline cursor-pointer"
               >
@@ -664,23 +1494,66 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
         <div className="bg-primary text-on-primary px-gutter-md py-2 flex flex-wrap items-center justify-between gap-2 shrink-0">
           <div className="flex items-center gap-2 min-w-0 flex-1">
             <span className="font-mono text-mono-sm bg-primary-container px-2 py-0.5 rounded shrink-0">
-              Para {pendingSelection.paragraphNumber}
+              p. {pendingSelection.pageNumber} • Para {pendingSelection.paragraphNumber}
             </span>
             <span className="text-body-sm truncate">“{pendingSelection.text}”</span>
           </div>
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {isPdfCanvasMode && pendingSelection.rects && pendingSelection.rects.length > 0 && (
+              <>
+                <button
+                  type="button"
+                  onClick={handleStartEditSelectedText}
+                  className="inline-flex items-center gap-1 px-3 py-1 rounded bg-surface-container-lowest text-primary font-label text-label-sm hover:bg-surface-container cursor-pointer whitespace-nowrap"
+                >
+                  <span className="material-symbols-outlined text-[14px]">edit</span>
+                  Edit Text
+                </button>
+
+                {!confirmDeleteSelection ? (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteSelection(true)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-error/90 text-white font-label text-label-sm hover:bg-error cursor-pointer whitespace-nowrap"
+                  >
+                    <span className="material-symbols-outlined text-[14px]">delete</span>
+                    Delete Text
+                  </button>
+                ) : (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-error text-white font-label text-label-sm">
+                    <span>Confirm delete?</span>
+                    <button
+                      type="button"
+                      onClick={handleConfirmDeleteSelectedText}
+                      className="underline font-bold cursor-pointer px-1"
+                    >
+                      Yes
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteSelection(false)}
+                      className="opacity-85 hover:opacity-100 cursor-pointer px-1"
+                    >
+                      No
+                    </button>
+                  </span>
+                )}
+              </>
+            )}
+
             <button
               type="button"
               onClick={() => {
                 onLinkExcerptToCanvas({
                   docId: activeDoc.id,
-                  pageNumber: currentPageObj.pageNumber,
+                  pageNumber: pendingSelection.pageNumber,
                   paragraphId: pendingSelection.paragraphId,
                   paragraphNumber: pendingSelection.paragraphNumber,
                   quote: pendingSelection.text,
-                  citation: activeDoc.filename.replace('.pdf', '').replace(/_/g, ' '),
+                  citation: activeDoc.filename.replace(/\.pdf$/i, '').replace(/_/g, ' '),
                 });
                 setPendingSelection(null);
+                setConfirmDeleteSelection(false);
               }}
               className="inline-flex items-center gap-1 px-3 py-1 rounded bg-accent-blue text-on-primary font-label text-label-sm hover:bg-blue-500 cursor-pointer whitespace-nowrap"
             >
@@ -689,7 +1562,10 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
             </button>
             <button
               type="button"
-              onClick={() => setPendingSelection(null)}
+              onClick={() => {
+                setPendingSelection(null);
+                setConfirmDeleteSelection(false);
+              }}
               aria-label="Dismiss selection bar"
               className="text-on-primary-container hover:text-white cursor-pointer"
             >
@@ -700,6 +1576,57 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
       )}
 
       {/* PDF Document Viewport */}
+      {isPdfCanvasMode && localPdfBlob ? (
+        <div className="flex-1 min-h-0 flex flex-col">
+          <PdfJsDocumentViewer
+            docId={activeDoc.id}
+            filename={activeDoc.filename}
+            pdfBlob={localPdfBlob}
+            zoomPercent={zoomPercent}
+            fitToWidth={fitToWidth}
+            activeTool={activeTool}
+            editMode={editMode}
+            editSubTool={editSubTool}
+            edits={pdfEdit.edits}
+            selectedEditId={pdfEdit.selectedEditId}
+            ocrBlocksByPage={pdfEdit.ocrBlocksByPage}
+            scannedPages={pdfEdit.scannedPages}
+            previewOriginalOnly={previewOriginalOnly}
+            searchQuery={searchQuery}
+            pagesMetadata={activeDoc.pages}
+            strokes={activeDoc.strokes}
+            scrollRequest={pdfScrollRequest}
+            focusedPageNumber={focusedPdfPage}
+            onDocumentLoaded={handlePdfDocumentLoaded}
+            onPdfDocReady={handlePdfDocReady}
+            onVisiblePageChange={handlePdfVisiblePageChange}
+            onComputedFitZoom={handleComputedFitZoom}
+            onTextSelected={handlePdfCanvasTextSelected}
+            onSelectEdit={pdfEdit.setSelectedEditId}
+            onUpdateEdit={pdfEdit.updateEditOperation}
+            onClickAddTextAt={handleClickAddTextAt}
+            onClickOcrBlock={handleClickOcrBlock}
+            onTogglePageBookmark={(pageNumber) => {
+              const pageMeta = activeDoc.pages.find((p) => p.pageNumber === pageNumber);
+              const targetParaId =
+                pageMeta?.paragraphs[0]?.id ?? `${activeDoc.id}-p${pageNumber}-para-1`;
+              onToggleBookmark(activeDoc.id, pageNumber, targetParaId);
+            }}
+            onClearPageAnnotations={(pageNumber) => {
+              onClearParagraphAnnotations(activeDoc.id, pageNumber, '*');
+            }}
+            onAddStroke={(pageNumber, points) => onAddStroke(activeDoc.id, pageNumber, points)}
+            onClearStrokes={(pageNumber) => onClearStrokes(activeDoc.id, pageNumber)}
+            onFocusCard={onFocusCard}
+            onSwitchToAnnotatedView={() => {
+              setEditMode(false);
+              setViewOriginalPdf(false);
+            }}
+            onReattachLocalPdf={handleReattachLocalPdf}
+            reattachingPdf={reattachingPdf}
+          />
+        </div>
+      ) : (
       <div className="flex-1 p-gutter-md sm:p-gutter-lg overflow-y-auto flex justify-center">
         <article
           ref={pageArticleRef}
@@ -765,13 +1692,12 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
 
           {/* Judgment Paragraphs */}
           <div className="flex flex-col gap-gutter-md font-body text-body-md text-on-surface leading-relaxed">
-            {currentPageObj.paragraphs.map((paragraph, idx) => {
+            {currentPageObj.paragraphs.map((paragraph) => {
               const isBookmarkedOrLinked = Boolean(
                 paragraph.bookmarked || paragraph.linkedCardId
               );
               const isFocused = focusedParagraphId === paragraph.id;
               const isSelectedPara = selectedParagraphId === paragraph.id;
-              const isTrailingMutedPara = false;
 
               if (isBookmarkedOrLinked) {
                 return (
@@ -876,11 +1802,7 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
                       : 'hover:bg-surface-container-low/40'
                   } ${isFocused ? 'animate-pulse-focus ring-1 ring-accent-blue' : ''}`}
                 >
-                  <p
-                    className={`text-pretty ${
-                      isTrailingMutedPara ? 'text-on-surface-variant' : ''
-                    }`}
-                  >
+                  <p className="text-pretty">
                     <span className="font-mono text-mono-sm text-on-surface-variant mr-gutter-sm tabular-nums">
                       {paragraph.number}.
                     </span>
@@ -927,6 +1849,7 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
           </div>
         </article>
       </div>
+      )}
     </section>
   );
 };

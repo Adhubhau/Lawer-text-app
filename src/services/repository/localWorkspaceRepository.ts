@@ -69,11 +69,17 @@ export class LocalWorkspaceRepository implements WorkspaceRepository {
   }
 
   async deleteDocumentPermanently(
-    _userId: string,
+    userId: string,
     _projectId: string,
-    _documentItem: LegalDocument
+    documentItem: LegalDocument
   ): Promise<void> {
-    // Local-only repository removes the document through the subsequent saveWorkspace call
+    if (userId) {
+      const { pdfEditStorage, pdfStorageProvider } = await import('../storage');
+      if (documentItem.storagePath) {
+        await pdfStorageProvider.deletePdf(userId, documentItem.storagePath);
+      }
+      await pdfEditStorage.deleteDocumentEdits(userId, documentItem.id).catch(() => {});
+    }
   }
 
   async resetWorkspace(userId: string): Promise<WorkspaceSnapshot> {

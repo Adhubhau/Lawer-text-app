@@ -9,12 +9,21 @@ export type AnnotationColor = 'amber' | 'blue' | 'emerald' | 'rose';
 
 export type AnnotationStyle = 'highlight' | 'underline' | 'strikeout';
 
+export interface PdfHighlightRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 export interface TextSpanAnnotation {
   id: string;
   start: number;
   end: number;
   style: AnnotationStyle;
   color: AnnotationColor;
+  rects?: PdfHighlightRect[];
+  selectedText?: string;
 }
 
 export interface DocumentParagraph {

@@ -4,6 +4,7 @@ import { createWorkspaceRepository } from '../services/repository/firebaseWorksp
 import {
   AnnotationColor,
   CanvasCard,
+  DocumentPage,
   LegalDocument,
   MatterWorkspace,
   PdfTool,
@@ -11,15 +12,67 @@ import {
   WorkspaceSettings,
 } from '../types/workspace';
 
+function createDefaultPageEntry(docId: string, pageNumber: number): DocumentPage {
+  return {
+    pageNumber,
+    paragraphs: [
+      {
+        id: `${docId}-p${pageNumber}-para-1`,
+        number: `${pageNumber}.1`,
+        text: `Page ${pageNumber} annotations and notes.`,
+        annotations: [],
+      },
+    ],
+  };
+}
+
+function ensurePageInDocument(doc: LegalDocument, pageNumber: number): LegalDocument {
+  if (doc.pages.some((p) => p.pageNumber === pageNumber)) {
+    return doc;
+  }
+  const nextPages = [...doc.pages, createDefaultPageEntry(doc.id, pageNumber)].sort(
+    (a, b) => a.pageNumber - b.pageNumber
+  );
+  return {
+    ...doc,
+    totalPages: Math.max(doc.totalPages, pageNumber),
+    pages: nextPages,
+  };
+}
+
+interface WorkspaceHistoryState {
+  matter: MatterWorkspace;
+  past: MatterWorkspace[];
+  future: MatterWorkspace[];
+}
+
+function buildPersistSignature(
+  matter: MatterWorkspace,
+  settings: WorkspaceSettings
+): string {
+  return JSON.stringify({
+    id: matter.id,
+    title: matter.title,
+    court: matter.court,
+    activeDocId: matter.activeDocId,
+    documents: matter.documents,
+    closedDocuments: matter.closedDocuments ?? [],
+    cards: matter.cards,
+    links: matter.links,
+    settings,
+  });
+}
+
 export function useWorkspaceStore(userId: string | null) {
   const repository = useMemo(() => createWorkspaceRepository(), []);
 
-  const [matter, setMatter] = useState<MatterWorkspace>(() => createEmptyMatter(userId));
+  const [history, setHistory] = useState<WorkspaceHistoryState>(() => ({
+    matter: createEmptyMatter(userId),
+    past: [],
+    future: [],
+  }));
   const [settings, setSettings] = useState<WorkspaceSettings>(() => ({ ...DEFAULT_SETTINGS }));
   const [hydratedForUserId, setHydratedForUserId] = useState<string | null>(null);
-
-  const [past, setPast] = useState<MatterWorkspace[]>([]);
-  const [future, setFuture] = useState<MatterWorkspace[]>([]);
   const [saveStatus, setSaveStatus] = useState<'saved' | 'saving'>('saved');
 
   const [activeTool, setActiveTool] = useState<PdfTool>('highlight');
@@ -30,42 +83,56 @@ export function useWorkspaceStore(userId: string | null) {
   const [focusedParagraphId, setFocusedParagraphId] = useState<string | null>(null);
 
   const saveTimerRef = useRef<number | null>(null);
-  const matterRef = useRef<MatterWorkspace>(matter);
+  const lastSavedSignatureRef = useRef<string>('');
+  const matterRef = useRef<MatterWorkspace>(history.matter);
   const settingsRef = useRef<WorkspaceSettings>(settings);
-  matterRef.current = matter;
+  matterRef.current = history.matter;
   settingsRef.current = settings;
+
+  const { matter, past, future } = history;
 
   // Hydrate strictly isolated workspace whenever authenticated userId changes
   useEffect(() => {
     let active = true;
-    setPast([]);
-    setFuture([]);
     setFocusedCardId(null);
     setFocusedParagraphId(null);
 
     if (!userId) {
-      setMatter(createEmptyMatter(null));
-      setSettings({ ...DEFAULT_SETTINGS });
+      const guestMatter = createEmptyMatter(null);
+      const guestSettings = { ...DEFAULT_SETTINGS };
+      lastSavedSignatureRef.current = buildPersistSignature(guestMatter, guestSettings);
+      setHistory({ matter: guestMatter, past: [], future: [] });
+      setSettings(guestSettings);
       setHydratedForUserId(null);
       return;
     }
 
     // Immediately clear any previous user's state before async load resolves
-    setMatter(createEmptyMatter(userId));
+    setHistory({ matter: createEmptyMatter(userId), past: [], future: [] });
     setHydratedForUserId(null);
 
     repository
       .loadWorkspace(userId)
       .then((snapshot) => {
         if (!active) return;
-        setMatter(snapshot.matter);
+        lastSavedSignatureRef.current = buildPersistSignature(
+          snapshot.matter,
+          snapshot.settings
+        );
+        setHistory({ matter: snapshot.matter, past: [], future: [] });
         setSettings(snapshot.settings);
         setActiveColor(snapshot.settings.defaultHighlightColor);
         setHydratedForUserId(userId);
       })
       .catch(() => {
         if (!active) return;
-        setMatter(createEmptyMatter(userId));
+        const fallbackMatter = createEmptyMatter(userId);
+        const fallbackSettings = { ...DEFAULT_SETTINGS };
+        lastSavedSignatureRef.current = buildPersistSignature(
+          fallbackMatter,
+          fallbackSettings
+        );
+        setHistory({ matter: fallbackMatter, past: [], future: [] });
         setHydratedForUserId(userId);
       });
 
@@ -74,59 +141,79 @@ export function useWorkspaceStore(userId: string | null) {
     };
   }, [repository, userId]);
 
-  // Persist changes through user-scoped repository with >= 1s debounce
+  // Persist changes through user-scoped repository with >= 1s debounce, skipping no-op saves
   useEffect(() => {
     if (!userId || hydratedForUserId !== userId || !settings.autoSave) return;
+
+    const signature = buildPersistSignature(matter, settings);
+    if (signature === lastSavedSignatureRef.current) {
+      return;
+    }
+
     setSaveStatus('saving');
     if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
     saveTimerRef.current = window.setTimeout(() => {
       repository
         .saveWorkspace(userId, { matter, settings })
+        .then(() => {
+          lastSavedSignatureRef.current = signature;
+        })
         .catch(() => {
           // Local user cache already saved; errors sanitized by handleFirestoreError
         })
         .finally(() => setSaveStatus('saved'));
     }, 1000);
+
     return () => {
       if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
     };
   }, [matter, settings, hydratedForUserId, repository, userId]);
 
+  // Pure atomic state transitions (zero nested setState calls inside updaters)
   const commitChange = useCallback(
     (updater: (prev: MatterWorkspace) => MatterWorkspace, recordHistory = true) => {
-      setMatter((prev) => {
-        const next = updater(prev);
+      setHistory((prevState) => {
+        const nextMatter = {
+          ...updater(prevState.matter),
+          updatedAt: new Date().toISOString(),
+        };
         if (recordHistory) {
-          setPast((p) => [...p.slice(-29), prev]);
-          setFuture([]);
+          return {
+            matter: nextMatter,
+            past: [...prevState.past.slice(-29), prevState.matter],
+            future: [],
+          };
         }
-        return { ...next, updatedAt: new Date().toISOString() };
+        return {
+          ...prevState,
+          matter: nextMatter,
+        };
       });
     },
     []
   );
 
   const undo = useCallback(() => {
-    setPast((prevPast) => {
-      if (prevPast.length === 0) return prevPast;
-      const previous = prevPast[prevPast.length - 1];
-      setMatter((current) => {
-        setFuture((f) => [current, ...f]);
-        return previous;
-      });
-      return prevPast.slice(0, -1);
+    setHistory((prevState) => {
+      if (prevState.past.length === 0) return prevState;
+      const previous = prevState.past[prevState.past.length - 1];
+      return {
+        matter: previous,
+        past: prevState.past.slice(0, -1),
+        future: [prevState.matter, ...prevState.future.slice(0, 29)],
+      };
     });
   }, []);
 
   const redo = useCallback(() => {
-    setFuture((prevFuture) => {
-      if (prevFuture.length === 0) return prevFuture;
-      const next = prevFuture[0];
-      setMatter((current) => {
-        setPast((p) => [...p, current]);
-        return next;
-      });
-      return prevFuture.slice(1);
+    setHistory((prevState) => {
+      if (prevState.future.length === 0) return prevState;
+      const next = prevState.future[0];
+      return {
+        matter: next,
+        past: [...prevState.past.slice(-29), prevState.matter],
+        future: prevState.future.slice(1),
+      };
     });
   }, []);
 
@@ -173,6 +260,81 @@ export function useWorkspaceStore(userId: string | null) {
     [commitChange, userId]
   );
 
+  const renameDocument = useCallback(
+    (docId: string, rawFilename: string) => {
+      const trimmed = rawFilename.trim();
+      if (!trimmed) return;
+      const ensured = trimmed.toLowerCase().endsWith('.pdf') ? trimmed : `${trimmed}.pdf`;
+      const safeName = ensured.slice(0, 200);
+
+      commitChange(
+        (m) => ({
+          ...m,
+          documents: m.documents.map((d) =>
+            d.id === docId ? { ...d, filename: safeName } : d
+          ),
+          closedDocuments: (m.closedDocuments ?? []).map((d) =>
+            d.id === docId ? { ...d, filename: safeName } : d
+          ),
+        }),
+        true
+      );
+    },
+    [commitChange]
+  );
+
+  const attachLocalPdfToDocument = useCallback(
+    (docId: string, storagePath: string, totalPages?: number, pages?: DocumentPage[]) => {
+      commitChange(
+        (m) => {
+          const patchDoc = (d: LegalDocument): LegalDocument => {
+            if (d.id !== docId) return d;
+            const nextTotal = totalPages ? Math.max(1, totalPages) : d.totalPages;
+            return {
+              ...d,
+              storagePath,
+              downloadUrl: undefined,
+              totalPages: nextTotal,
+              currentPage: Math.min(Math.max(1, d.currentPage), nextTotal),
+              pages: pages && pages.length > 0 ? pages : d.pages,
+            };
+          };
+          return {
+            ...m,
+            documents: m.documents.map(patchDoc),
+            closedDocuments: (m.closedDocuments ?? []).map(patchDoc),
+          };
+        },
+        false
+      );
+    },
+    [commitChange]
+  );
+
+  const syncDocumentPages = useCallback(
+    (docId: string, totalPages: number) => {
+      const safeTotal = Math.max(1, Math.min(5000, Math.round(totalPages)));
+      commitChange((m) => {
+        let changed = false;
+        const nextDocs = m.documents.map((d) => {
+          if (d.id !== docId) return d;
+          const clampedCurrent = Math.min(Math.max(1, d.currentPage), safeTotal);
+          if (d.totalPages === safeTotal && d.currentPage === clampedCurrent) {
+            return d;
+          }
+          changed = true;
+          return {
+            ...d,
+            totalPages: safeTotal,
+            currentPage: clampedCurrent,
+          };
+        });
+        return changed ? { ...m, documents: nextDocs } : m;
+      }, false);
+    },
+    [commitChange]
+  );
+
   /**
    * Closes a PDF tab from the active reader without deleting its cloud file
    * or Firestore metadata. Updates activeDocId immediately.
@@ -195,9 +357,7 @@ export function useWorkspaceStore(userId: string | null) {
         }
 
         const existingClosed = (m.closedDocuments ?? []).filter((d) => d.id !== docId);
-        const nextClosed = closingDoc.storagePath
-          ? [closingDoc, ...existingClosed]
-          : [closingDoc, ...existingClosed];
+        const nextClosed = [closingDoc, ...existingClosed];
 
         return {
           ...m,
@@ -227,7 +387,7 @@ export function useWorkspaceStore(userId: string | null) {
   );
 
   /**
-   * Permanently deletes a user's own PDF document from Firebase Storage
+   * Permanently deletes a user's own PDF document from local IndexedDB storage
    * and its Firestore metadata, then updates the workspace immediately.
    */
   const deleteDocumentPermanently = useCallback(
@@ -267,12 +427,14 @@ export function useWorkspaceStore(userId: string | null) {
         updatedAt: new Date().toISOString(),
       };
 
-      setMatter(nextMatter);
-      setPast([]);
-      setFuture([]);
+      const nextSig = buildPersistSignature(nextMatter, settingsRef.current);
+      setHistory({ matter: nextMatter, past: [], future: [] });
 
       await repository
         .saveWorkspace(userId, { matter: nextMatter, settings: settingsRef.current })
+        .then(() => {
+          lastSavedSignatureRef.current = nextSig;
+        })
         .catch(() => {});
     },
     [repository, userId]
@@ -289,28 +451,31 @@ export function useWorkspaceStore(userId: string | null) {
       commitChange(
         (m) => ({
           ...m,
-          documents: m.documents.map((d) =>
-            d.id !== docId
-              ? d
-              : {
-                  ...d,
-                  pages: d.pages.map((p) =>
-                    p.pageNumber !== pageNumber
-                      ? p
+          documents: m.documents.map((rawDoc) => {
+            if (rawDoc.id !== docId) return rawDoc;
+            const d = ensurePageInDocument(rawDoc, pageNumber);
+            return {
+              ...d,
+              pages: d.pages.map((p) => {
+                if (p.pageNumber !== pageNumber) return p;
+                const targetId =
+                  p.paragraphs.some((para) => para.id === paragraphId)
+                    ? paragraphId
+                    : p.paragraphs[0]?.id;
+                return {
+                  ...p,
+                  paragraphs: p.paragraphs.map((para) =>
+                    para.id !== targetId
+                      ? para
                       : {
-                          ...p,
-                          paragraphs: p.paragraphs.map((para) =>
-                            para.id !== paragraphId
-                              ? para
-                              : {
-                                  ...para,
-                                  annotations: [...para.annotations, { ...annotation, id }],
-                                }
-                          ),
+                          ...para,
+                          annotations: [...para.annotations, { ...annotation, id }],
                         }
                   ),
-                }
-          ),
+                };
+              }),
+            };
+          }),
         }),
         true
       );
@@ -334,7 +499,9 @@ export function useWorkspaceStore(userId: string | null) {
                       : {
                           ...p,
                           paragraphs: p.paragraphs.map((para) =>
-                            para.id !== paragraphId ? para : { ...para, annotations: [] }
+                            paragraphId === '*' || para.id === paragraphId
+                              ? { ...para, annotations: [] }
+                              : para
                           ),
                         }
                   ),
@@ -352,25 +519,28 @@ export function useWorkspaceStore(userId: string | null) {
       commitChange(
         (m) => ({
           ...m,
-          documents: m.documents.map((d) =>
-            d.id !== docId
-              ? d
-              : {
-                  ...d,
-                  pages: d.pages.map((p) =>
-                    p.pageNumber !== pageNumber
-                      ? p
-                      : {
-                          ...p,
-                          paragraphs: p.paragraphs.map((para) =>
-                            para.id !== paragraphId
-                              ? para
-                              : { ...para, bookmarked: !para.bookmarked }
-                          ),
-                        }
+          documents: m.documents.map((rawDoc) => {
+            if (rawDoc.id !== docId) return rawDoc;
+            const d = ensurePageInDocument(rawDoc, pageNumber);
+            return {
+              ...d,
+              pages: d.pages.map((p) => {
+                if (p.pageNumber !== pageNumber) return p;
+                const targetId =
+                  p.paragraphs.some((para) => para.id === paragraphId)
+                    ? paragraphId
+                    : p.paragraphs[0]?.id;
+                return {
+                  ...p,
+                  paragraphs: p.paragraphs.map((para) =>
+                    para.id !== targetId
+                      ? para
+                      : { ...para, bookmarked: !para.bookmarked }
                   ),
-                }
-          ),
+                };
+              }),
+            };
+          }),
         }),
         true
       );
@@ -463,30 +633,33 @@ export function useWorkspaceStore(userId: string | null) {
         return {
           ...m,
           cards: [...m.cards, newCard],
-          documents: m.documents.map((d) =>
-            d.id !== docId
-              ? d
-              : {
-                  ...d,
-                  pages: d.pages.map((p) =>
-                    p.pageNumber !== pageNumber
-                      ? p
+          documents: m.documents.map((rawDoc) => {
+            if (rawDoc.id !== docId) return rawDoc;
+            const d = ensurePageInDocument(rawDoc, pageNumber);
+            return {
+              ...d,
+              pages: d.pages.map((p) => {
+                if (p.pageNumber !== pageNumber) return p;
+                const targetId =
+                  p.paragraphs.some((para) => para.id === paragraphId)
+                    ? paragraphId
+                    : p.paragraphs[0]?.id;
+                return {
+                  ...p,
+                  paragraphs: p.paragraphs.map((para) =>
+                    para.id !== targetId
+                      ? para
                       : {
-                          ...p,
-                          paragraphs: p.paragraphs.map((para) =>
-                            para.id !== paragraphId
-                              ? para
-                              : {
-                                  ...para,
-                                  bookmarked: true,
-                                  linkedCardId: cardId,
-                                  linkedLabel: `Excerpt #${excerptCount} →`,
-                                }
-                          ),
+                          ...para,
+                          bookmarked: true,
+                          linkedCardId: cardId,
+                          linkedLabel: `Excerpt #${excerptCount} →`,
                         }
                   ),
-                }
-          ),
+                };
+              }),
+            };
+          }),
         };
       }, true);
 
@@ -652,16 +825,16 @@ export function useWorkspaceStore(userId: string | null) {
   const resetWorkspace = useCallback(async () => {
     if (!userId) return;
     const fresh = await repository.resetWorkspace(userId);
-    setMatter(fresh.matter);
+    lastSavedSignatureRef.current = buildPersistSignature(fresh.matter, fresh.settings);
+    setHistory({ matter: fresh.matter, past: [], future: [] });
     setSettings(fresh.settings);
     setActiveColor(fresh.settings.defaultHighlightColor);
-    setPast([]);
-    setFuture([]);
   }, [repository, userId]);
 
   return {
     matter,
     settings,
+    isHydrating: Boolean(userId) && hydratedForUserId !== userId,
     saveStatus,
     canUndo: past.length > 0,
     canRedo: future.length > 0,
@@ -677,6 +850,9 @@ export function useWorkspaceStore(userId: string | null) {
     selectDocument,
     changePage,
     addDocument,
+    renameDocument,
+    attachLocalPdfToDocument,
+    syncDocumentPages,
     closeDocumentTab,
     reopenDocument,
     deleteDocumentPermanently,

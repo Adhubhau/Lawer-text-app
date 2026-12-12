@@ -299,7 +299,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
               title={firebaseStatus.user.displayName || firebaseStatus.user.email || 'Account'}
               className="w-8 h-8 rounded bg-primary text-on-primary font-label text-label-sm flex items-center justify-center overflow-hidden border border-primary-container hover:bg-primary-container transition-colors cursor-pointer shrink-0"
             >
-              {firebaseStatus.user.photoURL ? (
+              {firebaseStatus.user.photoURL?.startsWith('https://') ? (
                 <img
                   src={firebaseStatus.user.photoURL}
                   alt={firebaseStatus.user.displayName || 'Account avatar'}
