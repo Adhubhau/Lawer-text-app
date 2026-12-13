@@ -59,6 +59,8 @@ export type DocumentCloudSyncStatus =
   | 'needs_drive_auth'
   | 'error';
 
+export type DocumentUploadStatus = 'local_only' | 'cloud_saved' | 'sync_failed';
+
 export interface LegalDocument {
   id: string;
   ownerId?: string;
@@ -74,8 +76,12 @@ export interface LegalDocument {
   driveFolderId?: string;
   fileSize?: number;
   mimeType?: string;
+  /** Persistent cloud upload status stored in Firestore */
+  uploadStatus?: DocumentUploadStatus;
   /** Latest edited PDF version uploaded separately to Google Drive */
   editedDriveFileId?: string;
+  /** Bounded list of edited PDF version Drive file IDs (original preserved separately) */
+  editedDriveFileIds?: string[];
   editedFilename?: string;
   editedVersionCount?: number;
   editedUpdatedAt?: string;

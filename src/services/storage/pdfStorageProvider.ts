@@ -33,12 +33,49 @@ export interface PdfStorageProvider {
     blob: Blob
   ): Promise<StoredPdfResult>;
   loadPdfBlob(userId: string, storagePath: string): Promise<Blob | null>;
+  renamePdf?(userId: string, storagePath: string, newFilename: string): Promise<void>;
   deletePdf(userId: string, storagePath: string): Promise<void>;
   getQuotaInfo(userId: string): Promise<LocalStorageQuotaInfo>;
 }
 
 export const MAX_LOCAL_PDF_BYTES = 50 * 1024 * 1024; // 50 MB per PDF
 export const LOCAL_IDB_PREFIX = 'local-idb://';
+
+/**
+ * Verifies that a Blob is non-empty, within the 50 MB limit, and begins with
+ * a valid PDF header (%PDF-) within the first 1024 bytes per ISO 32000-1.
+ */
+export async function validateStoredPdfBlob(
+  blob: unknown
+): Promise<{ valid: boolean; reason?: string }> {
+  if (!(blob instanceof Blob)) {
+    return { valid: false, reason: 'Stored entry is not a valid binary Blob.' };
+  }
+  if (blob.size <= 0) {
+    return { valid: false, reason: 'PDF file is empty (0 bytes).' };
+  }
+  if (blob.size > MAX_LOCAL_PDF_BYTES) {
+    return { valid: false, reason: 'PDF file exceeds the 50 MB local storage limit.' };
+  }
+  try {
+    const headerBuffer = await blob.slice(0, 1024).arrayBuffer();
+    const bytes = new Uint8Array(headerBuffer);
+    for (let i = 0; i <= bytes.byteLength - 5; i++) {
+      if (
+        bytes[i] === 0x25 && // %
+        bytes[i + 1] === 0x50 && // P
+        bytes[i + 2] === 0x44 && // D
+        bytes[i + 3] === 0x46 && // F
+        bytes[i + 4] === 0x2d // -
+      ) {
+        return { valid: true };
+      }
+    }
+    return { valid: false, reason: 'Missing %PDF- header signature (file is invalid or corrupted).' };
+  } catch {
+    return { valid: false, reason: 'Unable to read stored PDF binary data.' };
+  }
+}
 
 export function sanitizePdfFilename(filename: string): string {
   const base = filename

@@ -125,6 +125,10 @@ export function usePdfEditSession(
   const [editNotice, setEditNotice] = useState<string | null>(null);
 
   const hydratedKeyRef = useRef<string | null>(null);
+  const activeSessionKeyRef = useRef<string | null>(null);
+  const mountedRef = useRef<boolean>(true);
+  const ocrProgressTimerRef = useRef<number | null>(null);
+  const exportProgressTimerRef = useRef<number | null>(null);
   const sessionRef = useRef({
     edits: history.edits,
     ocrBlocksByPage,
@@ -132,6 +136,19 @@ export function usePdfEditSession(
     lastSavedAt,
     hasSavedEditedBinary,
   });
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (ocrProgressTimerRef.current !== null) {
+        window.clearTimeout(ocrProgressTimerRef.current);
+      }
+      if (exportProgressTimerRef.current !== null) {
+        window.clearTimeout(exportProgressTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     sessionRef.current = {
@@ -147,12 +164,23 @@ export function usePdfEditSession(
   useEffect(() => {
     let active = true;
     const key = userId && docId ? `${userId}::${docId}` : null;
+    activeSessionKeyRef.current = key;
+
+    if (ocrProgressTimerRef.current !== null) {
+      window.clearTimeout(ocrProgressTimerRef.current);
+      ocrProgressTimerRef.current = null;
+    }
+    if (exportProgressTimerRef.current !== null) {
+      window.clearTimeout(exportProgressTimerRef.current);
+      exportProgressTimerRef.current = null;
+    }
 
     setSelectedEditId(null);
     setEditError(null);
     setEditNotice(null);
     setOcrError(null);
     setOcrProgress(null);
+    setExportProgress(null);
 
     if (!userId || !docId) {
       hydratedKeyRef.current = null;
@@ -342,8 +370,10 @@ export function usePdfEditSession(
   );
 
   const analyzeDocumentForScans = useCallback(async (pdfDoc: PDFDocumentProxy) => {
+    const startKey = activeSessionKeyRef.current;
     try {
       const detected = await detectScannedPagesInDocument(pdfDoc);
+      if (!mountedRef.current || activeSessionKeyRef.current !== startKey) return;
       setScannedPages(detected);
     } catch {
       // Non-fatal
@@ -352,13 +382,20 @@ export function usePdfEditSession(
 
   const runPageOcr = useCallback(
     async (pdfDoc: PDFDocumentProxy, pageNumber: number) => {
+      const startKey = activeSessionKeyRef.current;
+      if (ocrProgressTimerRef.current !== null) {
+        window.clearTimeout(ocrProgressTimerRef.current);
+        ocrProgressTimerRef.current = null;
+      }
       setOcrBusy(true);
       setOcrError(null);
       setOcrProgress({ stage: `Starting OCR on page ${pageNumber}...`, percent: 2 });
       try {
         const blocks = await runOcrOnPdfPage(pdfDoc, pageNumber, ocrLanguage, (upd) => {
+          if (!mountedRef.current || activeSessionKeyRef.current !== startKey) return;
           setOcrProgress(upd);
         });
+        if (!mountedRef.current || activeSessionKeyRef.current !== startKey) return;
         setOcrBlocksByPage((prev) => ({
           ...prev,
           [pageNumber]: blocks,
@@ -375,14 +412,22 @@ export function usePdfEditSession(
           );
         }
       } catch (err) {
+        if (!mountedRef.current || activeSessionKeyRef.current !== startKey) return;
         setOcrError(
           err instanceof Error
             ? `OCR failed: ${err.message}`
             : 'Unable to run OCR on this page. Check your internet connection for OCR language models and try again.'
         );
       } finally {
-        setOcrBusy(false);
-        window.setTimeout(() => setOcrProgress(null), 1600);
+        if (mountedRef.current) {
+          setOcrBusy(false);
+          if (activeSessionKeyRef.current === startKey) {
+            ocrProgressTimerRef.current = window.setTimeout(() => {
+              if (mountedRef.current) setOcrProgress(null);
+              ocrProgressTimerRef.current = null;
+            }, 1600);
+          }
+        }
       }
     },
     [ocrLanguage]
@@ -397,6 +442,11 @@ export function usePdfEditSession(
         setEditError('Sign in to save your PDF edits.');
         return null;
       }
+      const startKey = `${userId}::${docId}`;
+      if (exportProgressTimerRef.current !== null) {
+        window.clearTimeout(exportProgressTimerRef.current);
+        exportProgressTimerRef.current = null;
+      }
       setSavingChanges(true);
       setEditError(null);
       setEditNotice(null);
@@ -405,7 +455,11 @@ export function usePdfEditSession(
       try {
         const current = sessionRef.current;
         const result = await exportEditedPdf(originalPdfBlob, filename, current.edits, {
-          onProgress: (percent, message) => setExportProgress({ percent, message }),
+          onProgress: (percent, message) => {
+            if (mountedRef.current && activeSessionKeyRef.current === startKey) {
+              setExportProgress({ percent, message });
+            }
+          },
         });
 
         const stored = await pdfEditStorage.saveEditedPdfBinary(
@@ -428,14 +482,16 @@ export function usePdfEditSession(
         };
 
         await pdfEditStorage.saveEditSession(userId, nextSession);
-        setLastSavedAt(stored.savedAt);
-        setHasSavedEditedBinary(true);
-        setHasUnsavedChanges(false);
-        setEditNotice(
-          `Saved edited version (${result.appliedEditCount} ${
-            result.appliedEditCount === 1 ? 'edit' : 'edits'
-          }). Original PDF remains unchanged.`
-        );
+        if (mountedRef.current && activeSessionKeyRef.current === startKey) {
+          setLastSavedAt(stored.savedAt);
+          setHasSavedEditedBinary(true);
+          setHasUnsavedChanges(false);
+          setEditNotice(
+            `Saved edited version (${result.appliedEditCount} ${
+              result.appliedEditCount === 1 ? 'edit' : 'edits'
+            }). Original PDF remains unchanged.`
+          );
+        }
         return {
           blob: result.blob,
           bytes: result.bytes,
@@ -443,13 +499,20 @@ export function usePdfEditSession(
           appliedEditCount: result.appliedEditCount,
         };
       } catch (err) {
-        setEditError(
-          err instanceof Error ? err.message : 'Unable to save edited PDF changes.'
-        );
+        if (mountedRef.current && activeSessionKeyRef.current === startKey) {
+          setEditError(
+            err instanceof Error ? err.message : 'Unable to save edited PDF changes.'
+          );
+        }
         return null;
       } finally {
-        setSavingChanges(false);
-        window.setTimeout(() => setExportProgress(null), 1200);
+        if (mountedRef.current) {
+          setSavingChanges(false);
+          exportProgressTimerRef.current = window.setTimeout(() => {
+            if (mountedRef.current) setExportProgress(null);
+            exportProgressTimerRef.current = null;
+          }, 1200);
+        }
       }
     },
     [userId, docId]
@@ -457,6 +520,11 @@ export function usePdfEditSession(
 
   const downloadEditedPdf = useCallback(
     async (originalPdfBlob: Blob, filename: string) => {
+      const startKey = activeSessionKeyRef.current;
+      if (exportProgressTimerRef.current !== null) {
+        window.clearTimeout(exportProgressTimerRef.current);
+        exportProgressTimerRef.current = null;
+      }
       setExportingPdf(true);
       setEditError(null);
       setEditNotice(null);
@@ -465,42 +533,68 @@ export function usePdfEditSession(
       try {
         const current = sessionRef.current;
         const result = await exportEditedPdf(originalPdfBlob, filename, current.edits, {
-          onProgress: (percent, message) => setExportProgress({ percent, message }),
+          onProgress: (percent, message) => {
+            if (mountedRef.current && activeSessionKeyRef.current === startKey) {
+              setExportProgress({ percent, message });
+            }
+          },
         });
 
         triggerPdfBlobDownload(result.blob, result.filename);
 
+        let cacheWarning: string | null = null;
         if (userId && docId) {
-          const stored = await pdfEditStorage.saveEditedPdfBinary(
-            userId,
-            docId,
-            result.filename,
-            result.bytes
-          );
-          await pdfEditStorage.saveEditSession(userId, {
-            docId,
-            ownerId: userId,
-            edits: current.edits,
-            ocrBlocksByPage: current.ocrBlocksByPage,
-            scannedPages: current.scannedPages,
-            lastSavedAt: stored.savedAt,
-            hasSavedEditedBinary: true,
-            savedEditedSizeBytes: stored.sizeBytes,
-            version: 1,
-          });
-          setLastSavedAt(stored.savedAt);
-          setHasSavedEditedBinary(true);
-          setHasUnsavedChanges(false);
+          try {
+            const stored = await pdfEditStorage.saveEditedPdfBinary(
+              userId,
+              docId,
+              result.filename,
+              result.bytes
+            );
+            await pdfEditStorage.saveEditSession(userId, {
+              docId,
+              ownerId: userId,
+              edits: current.edits,
+              ocrBlocksByPage: current.ocrBlocksByPage,
+              scannedPages: current.scannedPages,
+              lastSavedAt: stored.savedAt,
+              hasSavedEditedBinary: true,
+              savedEditedSizeBytes: stored.sizeBytes,
+              version: 1,
+            });
+            if (mountedRef.current && activeSessionKeyRef.current === startKey) {
+              setLastSavedAt(stored.savedAt);
+              setHasSavedEditedBinary(true);
+              setHasUnsavedChanges(false);
+            }
+          } catch (cacheErr) {
+            cacheWarning =
+              cacheErr instanceof Error
+                ? cacheErr.message
+                : 'Local browser storage could not cache the edited copy.';
+          }
         }
 
-        setEditNotice(`Downloaded ${result.filename} (original file preserved unchanged).`);
+        if (mountedRef.current && activeSessionKeyRef.current === startKey) {
+          setEditNotice(`Downloaded ${result.filename} (original file preserved unchanged).`);
+          if (cacheWarning) {
+            setEditError(`PDF downloaded, but local cache warning: ${cacheWarning}`);
+          }
+        }
       } catch (err) {
-        setEditError(
-          err instanceof Error ? err.message : 'Unable to export edited PDF file.'
-        );
+        if (mountedRef.current && activeSessionKeyRef.current === startKey) {
+          setEditError(
+            err instanceof Error ? err.message : 'Unable to export edited PDF file.'
+          );
+        }
       } finally {
-        setExportingPdf(false);
-        window.setTimeout(() => setExportProgress(null), 1400);
+        if (mountedRef.current) {
+          setExportingPdf(false);
+          exportProgressTimerRef.current = window.setTimeout(() => {
+            if (mountedRef.current) setExportProgress(null);
+            exportProgressTimerRef.current = null;
+          }, 1400);
+        }
       }
     },
     [userId, docId]

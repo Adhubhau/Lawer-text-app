@@ -135,13 +135,24 @@
           "type": "string",
           "enum": ["", "application/pdf"]
         },
+        "uploadStatus": {
+          "type": "string",
+          "enum": ["local_only", "cloud_saved", "sync_failed"]
+        },
         "uploadedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "lastModifiedAt": {
           "type": "string",
           "format": "date-time"
         },
         "editedDriveFileId": {
           "type": "string",
           "maxLength": 200
+        },
+        "editedDriveFileIds": {
+          "type": "array"
         },
         "editedFilename": {
           "type": "string",

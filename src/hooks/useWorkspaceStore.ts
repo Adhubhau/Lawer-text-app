@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createEmptyMatter, DEFAULT_SETTINGS } from '../data/initialWorkspace';
 import { createWorkspaceRepository } from '../services/repository/firebaseWorkspaceRepository';
+import { pdfStorageProvider } from '../services/storage';
 import {
   AnnotationColor,
   CanvasCard,
@@ -83,11 +84,26 @@ export function useWorkspaceStore(userId: string | null) {
   const [focusedParagraphId, setFocusedParagraphId] = useState<string | null>(null);
 
   const saveTimerRef = useRef<number | null>(null);
+  const focusCardTimerRef = useRef<number | null>(null);
+  const focusParaTimerRef = useRef<number | null>(null);
+  const activeUserIdRef = useRef<string | null>(userId);
   const lastSavedSignatureRef = useRef<string>('');
   const matterRef = useRef<MatterWorkspace>(history.matter);
   const settingsRef = useRef<WorkspaceSettings>(settings);
+  activeUserIdRef.current = userId;
   matterRef.current = history.matter;
   settingsRef.current = settings;
+
+  useEffect(() => {
+    return () => {
+      if (focusCardTimerRef.current !== null) {
+        window.clearTimeout(focusCardTimerRef.current);
+      }
+      if (focusParaTimerRef.current !== null) {
+        window.clearTimeout(focusParaTimerRef.current);
+      }
+    };
+  }, []);
 
   const { matter, past, future } = history;
 
@@ -152,16 +168,24 @@ export function useWorkspaceStore(userId: string | null) {
 
     setSaveStatus('saving');
     if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
+    const targetUserId = userId;
     saveTimerRef.current = window.setTimeout(() => {
+      if (activeUserIdRef.current !== targetUserId) return;
       repository
-        .saveWorkspace(userId, { matter, settings })
+        .saveWorkspace(targetUserId, { matter, settings })
         .then(() => {
-          lastSavedSignatureRef.current = signature;
+          if (activeUserIdRef.current === targetUserId) {
+            lastSavedSignatureRef.current = signature;
+          }
         })
         .catch(() => {
           // Local user cache already saved; errors sanitized by handleFirestoreError
         })
-        .finally(() => setSaveStatus('saved'));
+        .finally(() => {
+          if (activeUserIdRef.current === targetUserId) {
+            setSaveStatus('saved');
+          }
+        });
     }, 1000);
 
     return () => {
@@ -267,20 +291,29 @@ export function useWorkspaceStore(userId: string | null) {
       const ensured = trimmed.toLowerCase().endsWith('.pdf') ? trimmed : `${trimmed}.pdf`;
       const safeName = ensured.slice(0, 200);
 
+      const currentMatter = matterRef.current;
+      const targetDoc =
+        currentMatter.documents.find((d) => d.id === docId) ??
+        (currentMatter.closedDocuments ?? []).find((d) => d.id === docId);
+
+      if (userId && targetDoc?.storagePath && pdfStorageProvider.renamePdf) {
+        pdfStorageProvider.renamePdf(userId, targetDoc.storagePath, safeName).catch(() => {});
+      }
+
       commitChange(
         (m) => ({
           ...m,
           documents: m.documents.map((d) =>
-            d.id === docId ? { ...d, filename: safeName } : d
+            d.id === docId ? { ...d, filename: safeName, lastModifiedAt: new Date().toISOString() } : d
           ),
           closedDocuments: (m.closedDocuments ?? []).map((d) =>
-            d.id === docId ? { ...d, filename: safeName } : d
+            d.id === docId ? { ...d, filename: safeName, lastModifiedAt: new Date().toISOString() } : d
           ),
         }),
         true
       );
     },
-    [commitChange]
+    [commitChange, userId]
   );
 
   const attachLocalPdfToDocument = useCallback(
@@ -321,9 +354,11 @@ export function useWorkspaceStore(userId: string | null) {
           | 'driveFolderId'
           | 'fileSize'
           | 'mimeType'
+          | 'uploadStatus'
           | 'uploadedAt'
           | 'lastModifiedAt'
           | 'editedDriveFileId'
+          | 'editedDriveFileIds'
           | 'editedFilename'
           | 'editedVersionCount'
           | 'editedUpdatedAt'
@@ -341,10 +376,24 @@ export function useWorkspaceStore(userId: string | null) {
             // Never overwrite an already-stored original driveFileId
             const preservedDriveFileId = d.driveFileId || patch.driveFileId;
             const nextTotal = patch.totalPages ? Math.max(1, patch.totalPages) : d.totalPages;
+            const existingEditedIds = d.editedDriveFileIds ?? [];
+            let nextEditedIds = existingEditedIds;
+            if (patch.editedDriveFileIds && patch.editedDriveFileIds.length > 0) {
+              nextEditedIds = Array.from(
+                new Set([...existingEditedIds, ...patch.editedDriveFileIds])
+              ).slice(-25);
+            } else if (patch.editedDriveFileId && !existingEditedIds.includes(patch.editedDriveFileId)) {
+              nextEditedIds = [...existingEditedIds, patch.editedDriveFileId].slice(-25);
+            }
+            const resolvedUploadStatus =
+              patch.uploadStatus ??
+              (preservedDriveFileId ? 'cloud_saved' : d.uploadStatus ?? 'local_only');
             return {
               ...d,
               ...patch,
               driveFileId: preservedDriveFileId,
+              uploadStatus: resolvedUploadStatus,
+              editedDriveFileIds: nextEditedIds.length > 0 ? nextEditedIds : undefined,
               totalPages: nextTotal,
               currentPage: Math.min(Math.max(1, d.currentPage), nextTotal),
               pages: patch.pages && patch.pages.length > 0 ? patch.pages : d.pages,
@@ -716,7 +765,13 @@ export function useWorkspaceStore(userId: string | null) {
       }, true);
 
       setFocusedCardId(cardId);
-      window.setTimeout(() => setFocusedCardId(null), 1800);
+      if (focusCardTimerRef.current !== null) {
+        window.clearTimeout(focusCardTimerRef.current);
+      }
+      focusCardTimerRef.current = window.setTimeout(() => {
+        setFocusedCardId(null);
+        focusCardTimerRef.current = null;
+      }, 1800);
       return cardId;
     },
     [commitChange]
@@ -857,14 +912,26 @@ export function useWorkspaceStore(userId: string | null) {
         false
       );
       setFocusedParagraphId(paragraphId);
-      window.setTimeout(() => setFocusedParagraphId(null), 1800);
+      if (focusParaTimerRef.current !== null) {
+        window.clearTimeout(focusParaTimerRef.current);
+      }
+      focusParaTimerRef.current = window.setTimeout(() => {
+        setFocusedParagraphId(null);
+        focusParaTimerRef.current = null;
+      }, 1800);
     },
     [commitChange]
   );
 
   const focusCard = useCallback((cardId: string) => {
     setFocusedCardId(cardId);
-    window.setTimeout(() => setFocusedCardId(null), 1800);
+    if (focusCardTimerRef.current !== null) {
+      window.clearTimeout(focusCardTimerRef.current);
+    }
+    focusCardTimerRef.current = window.setTimeout(() => {
+      setFocusedCardId(null);
+      focusCardTimerRef.current = null;
+    }, 1800);
   }, []);
 
   const updateSettings = useCallback((patch: Partial<WorkspaceSettings>) => {

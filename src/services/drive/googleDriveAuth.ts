@@ -14,6 +14,7 @@
 export const GOOGLE_DRIVE_SCOPE = 'https://www.googleapis.com/auth/drive.file' as const;
 const GIS_SCRIPT_SRC = 'https://accounts.google.com/gsi/client';
 const TOKEN_EXPIRY_BUFFER_MS = 60 * 1000; // Refresh 60s before actual expiry
+const TOKEN_REQUEST_TIMEOUT_MS = 120 * 1000; // Prevent permanent hang if mobile browser suppresses popup error_callback
 
 export type DriveAuthErrorCode =
   | 'not_configured'
@@ -124,6 +125,7 @@ export function isDriveTokenValid(firebaseUid: string | null, nowMs = Date.now()
 
 export function clearInMemoryDriveToken(): void {
   memoryToken = null;
+  pendingTokenRequest = null;
 }
 
 /**
@@ -217,10 +219,21 @@ export async function requestGoogleDriveToken(options: {
 
   pendingTokenRequest = new Promise<InMemoryDriveTokenState>((resolve, reject) => {
     let settled = false;
+    const timeoutId = window.setTimeout(() => {
+      finalize(() =>
+        reject(
+          new DriveAuthError(
+            'popup_closed',
+            'Google Drive authorization timed out before completing. Click Connect Drive to try again.'
+          )
+        )
+      );
+    }, TOKEN_REQUEST_TIMEOUT_MS);
 
     const finalize = (fn: () => void) => {
       if (settled) return;
       settled = true;
+      window.clearTimeout(timeoutId);
       pendingTokenRequest = null;
       fn();
     };
@@ -366,6 +379,7 @@ export async function requestGoogleDriveToken(options: {
 export async function revokeGoogleDriveAccess(): Promise<void> {
   const tokenToRevoke = memoryToken?.accessToken ?? null;
   memoryToken = null;
+  pendingTokenRequest = null;
 
   if (!tokenToRevoke || typeof window === 'undefined') {
     return;

@@ -7,6 +7,7 @@ import {
   PdfStorageProvider,
   sanitizePdfFilename,
   StoredPdfResult,
+  validateStoredPdfBlob,
 } from './pdfStorageProvider';
 
 const DB_NAME = 'lawyer_text_pdf_vault_v1';
@@ -111,6 +112,11 @@ export class IndexedDbPdfStorageProvider implements PdfStorageProvider {
       throw new Error('PDF file must be between 1 byte and 50 MB.');
     }
 
+    const validation = await validateStoredPdfBlob(file);
+    if (!validation.valid) {
+      throw new Error(validation.reason || 'Selected file is not a valid PDF document.');
+    }
+
     // Pre-check browser quota when StorageManager estimate API is available
     const quota = await this.getQuotaInfo(userId);
     if (quota.supported && quota.quotaBytes > 0) {
@@ -176,6 +182,21 @@ export class IndexedDbPdfStorageProvider implements PdfStorageProvider {
     }
     if (blob.size <= 0 || blob.size > MAX_LOCAL_PDF_BYTES) {
       throw new Error('PDF file must be between 1 byte and 50 MB.');
+    }
+
+    const validation = await validateStoredPdfBlob(blob);
+    if (!validation.valid) {
+      throw new Error(validation.reason || 'Downloaded PDF data is invalid or corrupted.');
+    }
+
+    const quota = await this.getQuotaInfo(userId);
+    if (quota.supported && quota.quotaBytes > 0) {
+      const remaining = Math.max(0, quota.quotaBytes - quota.usedBytes);
+      if (blob.size > remaining) {
+        throw new Error(
+          'Not enough free browser storage on this device to cache this PDF. Delete unused PDFs to free space.'
+        );
+      }
     }
 
     const safeName = sanitizePdfFilename(filename);
@@ -246,12 +267,63 @@ export class IndexedDbPdfStorageProvider implements PdfStorageProvider {
       if (record.ownerId !== userId) {
         throw new Error('Access denied: PDF belongs to another user account.');
       }
+      const validation = await validateStoredPdfBlob(record.blob);
+      if (!validation.valid) {
+        // Self-heal: evict corrupted local cache entry so Drive re-download or re-upload succeeds
+        await new Promise<void>((resolve) => {
+          try {
+            const cleanupTx = db.transaction(STORE_NAME, 'readwrite');
+            cleanupTx.objectStore(STORE_NAME).delete(storagePath);
+            cleanupTx.oncomplete = () => resolve();
+            cleanupTx.onerror = () => resolve();
+            cleanupTx.onabort = () => resolve();
+          } catch {
+            resolve();
+          }
+        });
+        return null;
+      }
       return record.blob;
     } catch (error) {
       if (error instanceof Error && error.message.startsWith('Access denied:')) {
         throw error;
       }
       throw new Error(formatIndexedDbError(error));
+    } finally {
+      db.close();
+    }
+  }
+
+  async renamePdf(userId: string, storagePath: string, newFilename: string): Promise<void> {
+    if (!userId || !storagePath || !isLocalIndexedDbPath(storagePath)) return;
+    if (!isOwnedLocalStoragePath(userId, storagePath)) return;
+
+    const safeName = sanitizePdfFilename(newFilename);
+    let db: IDBDatabase;
+    try {
+      db = await openVaultDb();
+    } catch {
+      return;
+    }
+
+    try {
+      const existing = await new Promise<IndexedDbPdfRecord | undefined>((resolve, reject) => {
+        const tx = db.transaction(STORE_NAME, 'readonly');
+        const req = tx.objectStore(STORE_NAME).get(storagePath);
+        req.onsuccess = () => resolve(req.result as IndexedDbPdfRecord | undefined);
+        req.onerror = () => reject(req.error);
+      });
+      if (!existing || existing.ownerId !== userId) return;
+
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(STORE_NAME, 'readwrite');
+        tx.objectStore(STORE_NAME).put({ ...existing, filename: safeName });
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+        tx.onabort = () => reject(tx.error);
+      });
+    } catch {
+      // Non-fatal metadata alignment
     } finally {
       db.close();
     }

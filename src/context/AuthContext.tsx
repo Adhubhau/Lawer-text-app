@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import { User } from 'firebase/auth';
 import {
   applyAuthPersistence,
@@ -160,28 +160,42 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       ? 'Checking...'
       : result?.label ?? 'Configuration Missing';
 
-  return (
-    <AuthContext.Provider
-      value={{
-        status,
-        label,
-        result,
-        authReady,
-        user,
-        authError,
-        authBusy,
-        retest,
-        handleGoogleSignIn,
-        handleEmailSignIn,
-        handleEmailRegister,
-        handlePasswordReset,
-        handleSignOut,
-        clearAuthError,
-      }}
-    >
-      {children}
-    </AuthContext.Provider>
+  const contextValue = useMemo<AuthContextValue>(
+    () => ({
+      status,
+      label,
+      result,
+      authReady,
+      user,
+      authError,
+      authBusy,
+      retest,
+      handleGoogleSignIn,
+      handleEmailSignIn,
+      handleEmailRegister,
+      handlePasswordReset,
+      handleSignOut,
+      clearAuthError,
+    }),
+    [
+      status,
+      label,
+      result,
+      authReady,
+      user,
+      authError,
+      authBusy,
+      retest,
+      handleGoogleSignIn,
+      handleEmailSignIn,
+      handleEmailRegister,
+      handlePasswordReset,
+      handleSignOut,
+      clearAuthError,
+    ]
   );
+
+  return <AuthContext.Provider value={contextValue}>{children}</AuthContext.Provider>;
 };
 
 export function useAuth(): AuthContextValue {

@@ -92,15 +92,23 @@ function cleanEnvValue(value: unknown): string {
   return unquoted;
 }
 
+function getMetaEnv(): Record<string, unknown> {
+  if (typeof import.meta !== 'undefined' && import.meta && typeof import.meta.env === 'object' && import.meta.env) {
+    return import.meta.env as Record<string, unknown>;
+  }
+  return {};
+}
+
 function readFirebaseEnv(): RawFirebaseEnvConfig {
+  const env = getMetaEnv();
   return {
-    apiKey: cleanEnvValue(import.meta.env.VITE_FIREBASE_API_KEY),
-    authDomain: cleanEnvValue(import.meta.env.VITE_FIREBASE_AUTH_DOMAIN),
-    projectId: cleanEnvValue(import.meta.env.VITE_FIREBASE_PROJECT_ID),
-    storageBucket: cleanEnvValue(import.meta.env.VITE_FIREBASE_STORAGE_BUCKET),
-    messagingSenderId: cleanEnvValue(import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID),
-    appId: cleanEnvValue(import.meta.env.VITE_FIREBASE_APP_ID),
-    databaseId: cleanEnvValue(import.meta.env.VITE_FIREBASE_DATABASE_ID),
+    apiKey: cleanEnvValue(env.VITE_FIREBASE_API_KEY),
+    authDomain: cleanEnvValue(env.VITE_FIREBASE_AUTH_DOMAIN),
+    projectId: cleanEnvValue(env.VITE_FIREBASE_PROJECT_ID),
+    storageBucket: cleanEnvValue(env.VITE_FIREBASE_STORAGE_BUCKET),
+    messagingSenderId: cleanEnvValue(env.VITE_FIREBASE_MESSAGING_SENDER_ID),
+    appId: cleanEnvValue(env.VITE_FIREBASE_APP_ID),
+    databaseId: cleanEnvValue(env.VITE_FIREBASE_DATABASE_ID),
   };
 }
 

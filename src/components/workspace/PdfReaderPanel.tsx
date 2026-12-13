@@ -42,6 +42,7 @@ interface PdfReaderPanelProps {
   className?: string;
   onSelectDoc: (docId: string) => void;
   onOpenAddDoc: () => void;
+  onOpenDriveFiles?: () => void;
   onRequestRemoveDoc: (doc: LegalDocument) => void;
   onRenameDoc?: (docId: string, nextFilename: string) => void;
   onAttachLocalPdf?: (
@@ -59,9 +60,11 @@ interface PdfReaderPanelProps {
         | 'driveFolderId'
         | 'fileSize'
         | 'mimeType'
+        | 'uploadStatus'
         | 'uploadedAt'
         | 'lastModifiedAt'
         | 'editedDriveFileId'
+        | 'editedDriveFileIds'
         | 'editedFilename'
         | 'editedVersionCount'
         | 'editedUpdatedAt'
@@ -235,6 +238,7 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
   className = '',
   onSelectDoc,
   onOpenAddDoc,
+  onOpenDriveFiles,
   onRequestRemoveDoc,
   onRenameDoc,
   onAttachLocalPdf,
@@ -256,6 +260,8 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
     () => documents.find((d) => d.id === activeDocId) ?? documents[0],
     [documents, activeDocId]
   );
+  const activeDocRef = useRef<LegalDocument | undefined>(activeDoc);
+  activeDocRef.current = activeDoc;
 
   const [zoomPercent, setZoomPercent] = useState(110);
   const [fitToWidth, setFitToWidth] = useState(true);
@@ -294,6 +300,7 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
   const paragraphRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const scrollNonceRef = useRef<number>(1);
   const pdfDocProxyRef = useRef<PDFDocumentProxy | null>(null);
+  const loadedPdfDocKeyRef = useRef<string | null>(null);
 
   const pdfEdit = usePdfEditSession(userId, activeDoc?.id ?? null);
 
@@ -381,10 +388,13 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
           // PDF.js viewer will still open the validated blob directly
         }
 
+        loadedPdfDocKeyRef.current = `${userId}:${doc.id}:${cached.storagePath}`;
+
         onUpdateDocumentCloudMetadata?.(doc.id, {
           storagePath: cached.storagePath,
           totalPages: extractedTotalPages,
           pages: extractedPages,
+          uploadStatus: 'cloud_saved',
           cloudSyncStatus: 'cloud_saved',
         });
 
@@ -395,6 +405,7 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
       } catch (err) {
         const message =
           err instanceof Error ? err.message : 'Unable to download PDF from Google Drive.';
+        loadedPdfDocKeyRef.current = null;
         setLocalPdfBlob(null);
         setViewOriginalPdf(false);
         setLocalPdfState('needs_drive_auth');
@@ -403,29 +414,45 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
         setDriveTransferProgress(null);
       }
     },
-    [userId, projectId, googleDrive, onUpdateDocumentCloudMetadata]
+    [userId, projectId, googleDrive.downloadPdfFromDriveWithAuth, onUpdateDocumentCloudMetadata]
   );
+
+  const fetchAndCacheFromDriveRef = useRef(fetchAndCacheFromDrive);
+  fetchAndCacheFromDriveRef.current = fetchAndCacheFromDrive;
+
+  const activeDocIdVal = activeDoc?.id ?? '';
+  const activeDocStoragePath = activeDoc?.storagePath ?? '';
+  const activeDocDriveFileId = activeDoc?.driveFileId ?? '';
 
   // Load user's PDF from local IndexedDB cache first; if absent on this device and Drive file ID exists,
   // fetch from Google Drive automatically when connected or prompt to connect Drive.
+  // Never wipe an already-loaded localPdfBlob for the same docId/storagePath when unrelated Drive state updates.
   useEffect(() => {
     let active = true;
 
     setLocalPdfError(null);
 
-    if (!userId || !activeDoc) {
+    const doc = activeDocRef.current;
+    if (!userId || !doc || doc.id !== activeDocIdVal) {
+      loadedPdfDocKeyRef.current = null;
       setLocalPdfBlob(null);
       setLocalPdfState('idle');
       setViewOriginalPdf(false);
       return;
     }
 
-    const hasLocalPath = isLocalIndexedDbPath(activeDoc.storagePath);
-    const hasDriveFile = Boolean(activeDoc.driveFileId);
+    const sourceKey = `${userId}:${doc.id}:${activeDocStoragePath}`;
+    if (loadedPdfDocKeyRef.current === sourceKey && localPdfState === 'ready' && localPdfBlob) {
+      return;
+    }
+
+    const hasLocalPath = isLocalIndexedDbPath(activeDocStoragePath);
+    const hasDriveFile = Boolean(activeDocDriveFileId);
 
     if (!hasLocalPath && !hasDriveFile) {
+      loadedPdfDocKeyRef.current = null;
       setLocalPdfBlob(null);
-      setLocalPdfState(activeDoc.storagePath ? 'missing_on_device' : 'idle');
+      setLocalPdfState(activeDocStoragePath ? 'missing_on_device' : 'idle');
       setViewOriginalPdf(false);
       return;
     }
@@ -433,14 +460,16 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
     setLocalPdfState('loading');
     setLocalPdfBlob(null);
 
-    const loadLocalPromise = hasLocalPath && activeDoc.storagePath
-      ? pdfStorageProvider.loadPdfBlob(userId, activeDoc.storagePath)
-      : Promise.resolve(null);
+    const loadLocalPromise =
+      hasLocalPath && activeDocStoragePath
+        ? pdfStorageProvider.loadPdfBlob(userId, activeDocStoragePath)
+        : Promise.resolve(null);
 
     loadLocalPromise
       .then((blob) => {
         if (!active) return;
         if (blob) {
+          loadedPdfDocKeyRef.current = sourceKey;
           setLocalPdfBlob(blob);
           setLocalPdfState('ready');
           setViewOriginalPdf(true);
@@ -448,9 +477,10 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
         }
 
         // Not present in IndexedDB on this device
+        loadedPdfDocKeyRef.current = null;
         if (hasDriveFile) {
           if (googleDrive.isConnected) {
-            void fetchAndCacheFromDrive(activeDoc, false);
+            void fetchAndCacheFromDriveRef.current(doc, false);
           } else {
             setLocalPdfState('needs_drive_auth');
             setViewOriginalPdf(false);
@@ -463,6 +493,7 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
       })
       .catch((err) => {
         if (!active) return;
+        loadedPdfDocKeyRef.current = null;
         if (hasDriveFile) {
           setLocalPdfState('needs_drive_auth');
           setViewOriginalPdf(false);
@@ -478,20 +509,17 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
     return () => {
       active = false;
     };
-  }, [
-    userId,
-    activeDoc?.id,
-    activeDoc?.storagePath,
-    activeDoc?.driveFileId,
-    googleDrive.isConnected,
-    fetchAndCacheFromDrive,
-  ]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [userId, activeDocIdVal, activeDocStoragePath, activeDocDriveFileId, googleDrive.isConnected]);
 
   const handleSyncActivePdfToDrive = async () => {
     if (!activeDoc || !localPdfBlob || !userId) return;
     setDriveSyncing(true);
     setDriveStatusError(null);
     setDriveStatusNotice(null);
+    onUpdateDocumentCloudMetadata?.(activeDoc.id, {
+      cloudSyncStatus: 'uploading',
+    });
     setDriveTransferProgress({
       percent: 4,
       loadedBytes: 0,
@@ -516,13 +544,18 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
         driveFolderId: uploaded.folderId,
         fileSize: uploaded.size || localPdfBlob.size,
         mimeType: 'application/pdf',
+        uploadStatus: 'cloud_saved',
         uploadedAt: uploaded.modifiedTime || new Date().toISOString(),
         cloudSyncStatus: 'cloud_saved',
       });
       setDriveStatusNotice(
-        `Cloud Saved to Google Drive (${googleDrive.folderName} · ${activeDoc.filename}).`
+        `Cloud Saved & verified in Google Drive (${googleDrive.folderName} · ${activeDoc.filename}).`
       );
     } catch (err) {
+      onUpdateDocumentCloudMetadata?.(activeDoc.id, {
+        uploadStatus: 'sync_failed',
+        cloudSyncStatus: 'error',
+      });
       setDriveStatusError(
         err instanceof Error ? err.message : 'Unable to upload PDF to Google Drive.'
       );
@@ -567,6 +600,7 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
 
       onUpdateDocumentCloudMetadata?.(activeDoc.id, {
         editedDriveFileId: uploaded.id,
+        editedDriveFileIds: [...(activeDoc.editedDriveFileIds ?? []), uploaded.id],
         editedFilename: uploaded.name || baseEditedFilename || versionFilename,
         editedVersionCount: nextVersion,
         editedUpdatedAt: uploaded.modifiedTime || new Date().toISOString(),
@@ -574,7 +608,7 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
       });
 
       setDriveStatusNotice(
-        `Uploaded edited version v${nextVersion} (${versionFilename}) to Google Drive. Original PDF preserved unchanged.`
+        `Uploaded & verified edited version v${nextVersion} (${versionFilename}) in Google Drive. Original PDF preserved unchanged.`
       );
     } catch (err) {
       setDriveStatusError(
@@ -652,18 +686,20 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
 
   const handlePdfDocumentLoaded = useCallback(
     (numPages: number) => {
-      if (!activeDoc) return;
-      onSyncDocumentPages?.(activeDoc.id, numPages);
+      const doc = activeDocRef.current;
+      if (!doc) return;
+      onSyncDocumentPages?.(doc.id, numPages);
     },
-    [activeDoc, onSyncDocumentPages]
+    [onSyncDocumentPages]
   );
 
   const handlePdfVisiblePageChange = useCallback(
     (pageNumber: number) => {
-      if (!activeDoc || activeDoc.currentPage === pageNumber) return;
-      onChangePage(activeDoc.id, pageNumber);
+      const doc = activeDocRef.current;
+      if (!doc || doc.currentPage === pageNumber) return;
+      onChangePage(doc.id, pageNumber);
     },
-    [activeDoc, onChangePage]
+    [onChangePage]
   );
 
   const handleComputedFitZoom = useCallback((percent: number) => {
@@ -678,6 +714,181 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
       }
     },
     [pdfEdit.analyzeDocumentForScans]
+  );
+
+  const handleTogglePdfPageBookmark = useCallback(
+    (pageNumber: number) => {
+      const doc = activeDocRef.current;
+      if (!doc) return;
+      const pageMeta = doc.pages.find((p) => p.pageNumber === pageNumber);
+      const targetParaId = pageMeta?.paragraphs[0]?.id ?? `${doc.id}-p${pageNumber}-para-1`;
+      onToggleBookmark(doc.id, pageNumber, targetParaId);
+    },
+    [onToggleBookmark]
+  );
+
+  const handleClearPdfPageAnnotations = useCallback(
+    (pageNumber: number) => {
+      const doc = activeDocRef.current;
+      if (!doc) return;
+      onClearParagraphAnnotations(doc.id, pageNumber, '*');
+    },
+    [onClearParagraphAnnotations]
+  );
+
+  const handleAddPdfStroke = useCallback(
+    (pageNumber: number, points: Array<{ x: number; y: number }>) => {
+      const doc = activeDocRef.current;
+      if (!doc) return;
+      onAddStroke(doc.id, pageNumber, points);
+    },
+    [onAddStroke]
+  );
+
+  const handleClearPdfStrokes = useCallback(
+    (pageNumber: number) => {
+      const doc = activeDocRef.current;
+      if (!doc) return;
+      onClearStrokes(doc.id, pageNumber);
+    },
+    [onClearStrokes]
+  );
+
+  const handleSwitchToAnnotatedView = useCallback(() => {
+    setEditMode(false);
+    setViewOriginalPdf(false);
+  }, []);
+
+  const editModeRef = useRef(editMode);
+  const activeToolRef = useRef(activeTool);
+  const activeColorRef = useRef(activeColor);
+  const formattingDefaultsRef = useRef(pdfEdit.formattingDefaults);
+  editModeRef.current = editMode;
+  activeToolRef.current = activeTool;
+  activeColorRef.current = activeColor;
+  formattingDefaultsRef.current = pdfEdit.formattingDefaults;
+
+  const handlePdfCanvasTextSelected = useCallback(
+    (selection: PdfSelectionPayload) => {
+      const doc = activeDocRef.current;
+      if (!doc) return;
+      const pageMeta = doc.pages.find((p) => p.pageNumber === selection.pageNumber);
+      const matchingParagraph =
+        pageMeta?.paragraphs.find((p) =>
+          p.text.toLowerCase().includes(selection.text.slice(0, 48).toLowerCase())
+        ) ?? pageMeta?.paragraphs[0];
+
+      const paragraphId = matchingParagraph?.id ?? `${doc.id}-p${selection.pageNumber}-para-1`;
+      const paragraphNumber = matchingParagraph?.number ?? `${selection.pageNumber}.1`;
+
+      let start = 0;
+      let end = selection.text.length;
+      if (matchingParagraph) {
+        const idx = matchingParagraph.text
+          .toLowerCase()
+          .indexOf(selection.text.slice(0, 48).toLowerCase());
+        if (idx >= 0) {
+          start = idx;
+          end = Math.min(matchingParagraph.text.length, idx + selection.text.length);
+        } else {
+          end = Math.min(matchingParagraph.text.length, selection.text.length);
+        }
+      }
+
+      const currentTool = activeToolRef.current;
+      if (
+        !editModeRef.current &&
+        (currentTool === 'highlight' || currentTool === 'underline' || currentTool === 'strikeout')
+      ) {
+        const style: AnnotationStyle = currentTool;
+        onAddAnnotation(doc.id, selection.pageNumber, paragraphId, {
+          start,
+          end,
+          style,
+          color:
+            currentTool === 'strikeout'
+              ? 'rose'
+              : currentTool === 'underline'
+              ? 'blue'
+              : activeColorRef.current,
+          rects: selection.rects,
+          selectedText: selection.text,
+        });
+      }
+
+      setConfirmDeleteSelection(false);
+      setPendingSelection({
+        pageNumber: selection.pageNumber,
+        paragraphId,
+        paragraphNumber,
+        start,
+        end,
+        text: selection.text,
+        rects: selection.rects,
+        estimatedFontSizePt: selection.estimatedFontSizePt,
+        sampledBackgroundHex: selection.sampledBackgroundHex,
+      });
+    },
+    [onAddAnnotation]
+  );
+
+  const handleClickAddTextAt = useCallback(
+    (pageNumber: number, x: number, y: number) => {
+      const defaults = formattingDefaultsRef.current;
+      setPreviewOriginalOnly(false);
+      pdfEdit.addEditOperation({
+        kind: 'add',
+        pageNumber,
+        x,
+        y,
+        width: Math.min(0.45, Math.max(0.22, 0.96 - x)),
+        height: 0.04,
+        backgroundColor: '#FFFFFF',
+        text: '',
+        fontFamily: defaults.fontFamily,
+        fontSize: defaults.fontSize,
+        bold: defaults.bold,
+        italic: defaults.italic,
+        underline: defaults.underline,
+        color: defaults.color,
+        align: defaults.align,
+        lineHeight: 1.25,
+      });
+      setEditSubTool('select_edit');
+    },
+    [pdfEdit.addEditOperation]
+  );
+
+  const handleClickOcrBlock = useCallback(
+    (block: OcrRecognizedBlock, sampledBackgroundHex?: string) => {
+      const defaults = formattingDefaultsRef.current;
+      setPreviewOriginalOnly(false);
+      const hasDevanagari = containsDevanagari(block.text);
+      const estimatedPt = Math.max(9, Math.min(28, Math.round(block.height * 792 * 0.78)));
+
+      pdfEdit.addEditOperation({
+        kind: 'ocr_replace',
+        pageNumber: block.pageNumber,
+        x: block.x,
+        y: block.y,
+        width: Math.max(0.22, block.width + 0.03),
+        height: Math.max(0.024, block.height),
+        maskRects: [{ x: block.x, y: block.y, width: block.width, height: block.height }],
+        backgroundColor: sampledBackgroundHex || '#FFFFFF',
+        originalText: block.text,
+        text: block.text,
+        fontFamily: hasDevanagari ? 'noto_sans_devanagari' : defaults.fontFamily,
+        fontSize: estimatedPt,
+        bold: defaults.bold,
+        italic: defaults.italic,
+        underline: defaults.underline,
+        color: defaults.color,
+        align: defaults.align,
+        lineHeight: 1.25,
+        sourceOcrBlockId: block.id,
+      });
+    },
+    [pdfEdit.addEditOperation]
   );
 
   const searchMatches = useMemo(() => {
@@ -744,19 +955,34 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
               </p>
             </div>
 
-            <button
-              type="button"
-              onClick={onOpenAddDoc}
-              className="inline-flex items-center justify-center gap-2 px-5 h-10 rounded bg-primary text-on-primary font-label text-label-md hover:bg-primary-container transition-colors cursor-pointer"
-            >
-              <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
-                upload_file
-              </span>
-              <span>Upload PDF</span>
-            </button>
+            <div className="flex flex-wrap items-center justify-center gap-2.5">
+              <button
+                type="button"
+                onClick={onOpenAddDoc}
+                className="inline-flex items-center justify-center gap-2 px-5 h-10 rounded bg-primary text-on-primary font-label text-label-md hover:bg-primary-container transition-colors cursor-pointer"
+              >
+                <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
+                  upload_file
+                </span>
+                <span>Upload PDF</span>
+              </button>
+
+              {onOpenDriveFiles && (
+                <button
+                  type="button"
+                  onClick={onOpenDriveFiles}
+                  className="inline-flex items-center justify-center gap-2 px-4 h-10 rounded border border-outline-variant bg-surface-container-low text-primary hover:border-primary font-label text-label-md transition-colors cursor-pointer"
+                >
+                  <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
+                    add_to_drive
+                  </span>
+                  <span>Browse Google Drive</span>
+                </button>
+              )}
+            </div>
 
             <p className="font-mono text-mono-sm text-on-surface-variant/90 leading-relaxed">
-              Connect Google Drive to store and sync your PDFs across devices, with automatic local browser caching (IndexedDB) for fast reopening.
+              Connect Google Drive to store, browse, and sync your PDFs across devices, with automatic local browser caching (IndexedDB) for fast reopening.
             </p>
 
             {closedDocuments.length > 0 && (
@@ -864,64 +1090,6 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
     }
   };
 
-  const handlePdfCanvasTextSelected = (selection: PdfSelectionPayload) => {
-    const pageMeta = activeDoc.pages.find((p) => p.pageNumber === selection.pageNumber);
-    const matchingParagraph =
-      pageMeta?.paragraphs.find((p) =>
-        p.text.toLowerCase().includes(selection.text.slice(0, 48).toLowerCase())
-      ) ?? pageMeta?.paragraphs[0];
-
-    const paragraphId = matchingParagraph?.id ?? `${activeDoc.id}-p${selection.pageNumber}-para-1`;
-    const paragraphNumber = matchingParagraph?.number ?? `${selection.pageNumber}.1`;
-
-    let start = 0;
-    let end = selection.text.length;
-    if (matchingParagraph) {
-      const idx = matchingParagraph.text
-        .toLowerCase()
-        .indexOf(selection.text.slice(0, 48).toLowerCase());
-      if (idx >= 0) {
-        start = idx;
-        end = Math.min(matchingParagraph.text.length, idx + selection.text.length);
-      } else {
-        end = Math.min(matchingParagraph.text.length, selection.text.length);
-      }
-    }
-
-    if (
-      !editMode &&
-      (activeTool === 'highlight' || activeTool === 'underline' || activeTool === 'strikeout')
-    ) {
-      const style: AnnotationStyle = activeTool;
-      onAddAnnotation(activeDoc.id, selection.pageNumber, paragraphId, {
-        start,
-        end,
-        style,
-        color:
-          activeTool === 'strikeout'
-            ? 'rose'
-            : activeTool === 'underline'
-            ? 'blue'
-            : activeColor,
-        rects: selection.rects,
-        selectedText: selection.text,
-      });
-    }
-
-    setConfirmDeleteSelection(false);
-    setPendingSelection({
-      pageNumber: selection.pageNumber,
-      paragraphId,
-      paragraphNumber,
-      start,
-      end,
-      text: selection.text,
-      rects: selection.rects,
-      estimatedFontSizePt: selection.estimatedFontSizePt,
-      sampledBackgroundHex: selection.sampledBackgroundHex,
-    });
-  };
-
   const handleStartEditSelectedText = () => {
     if (!pendingSelection) return;
     const box = computeBoundingBoxFromRects(pendingSelection.rects);
@@ -995,57 +1163,6 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
     window.getSelection()?.removeAllRanges();
     setPendingSelection(null);
     setConfirmDeleteSelection(false);
-  };
-
-  const handleClickAddTextAt = (pageNumber: number, x: number, y: number) => {
-    setPreviewOriginalOnly(false);
-    pdfEdit.addEditOperation({
-      kind: 'add',
-      pageNumber,
-      x,
-      y,
-      width: Math.min(0.45, Math.max(0.22, 0.96 - x)),
-      height: 0.04,
-      backgroundColor: '#FFFFFF',
-      text: '',
-      fontFamily: pdfEdit.formattingDefaults.fontFamily,
-      fontSize: pdfEdit.formattingDefaults.fontSize,
-      bold: pdfEdit.formattingDefaults.bold,
-      italic: pdfEdit.formattingDefaults.italic,
-      underline: pdfEdit.formattingDefaults.underline,
-      color: pdfEdit.formattingDefaults.color,
-      align: pdfEdit.formattingDefaults.align,
-      lineHeight: 1.25,
-    });
-    setEditSubTool('select_edit');
-  };
-
-  const handleClickOcrBlock = (block: OcrRecognizedBlock, sampledBackgroundHex?: string) => {
-    setPreviewOriginalOnly(false);
-    const hasDevanagari = containsDevanagari(block.text);
-    const estimatedPt = Math.max(9, Math.min(28, Math.round(block.height * 792 * 0.78)));
-
-    pdfEdit.addEditOperation({
-      kind: 'ocr_replace',
-      pageNumber: block.pageNumber,
-      x: block.x,
-      y: block.y,
-      width: Math.max(0.22, block.width + 0.03),
-      height: Math.max(0.024, block.height),
-      maskRects: [{ x: block.x, y: block.y, width: block.width, height: block.height }],
-      backgroundColor: sampledBackgroundHex || '#FFFFFF',
-      originalText: block.text,
-      text: block.text,
-      fontFamily: hasDevanagari ? 'noto_sans_devanagari' : pdfEdit.formattingDefaults.fontFamily,
-      fontSize: estimatedPt,
-      bold: pdfEdit.formattingDefaults.bold,
-      italic: pdfEdit.formattingDefaults.italic,
-      underline: pdfEdit.formattingDefaults.underline,
-      color: pdfEdit.formattingDefaults.color,
-      align: pdfEdit.formattingDefaults.align,
-      lineHeight: 1.25,
-      sourceOcrBlockId: block.id,
-    });
   };
 
   const handleNudgeSelectedEdit = (dx: number, dy: number) => {
@@ -1406,7 +1523,7 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
           />
 
           {(localPdfState === 'loading' || localPdfState === 'downloading_drive') && (
-            <span className="ml-1 inline-flex items-center gap-1 px-2 py-1 rounded bg-surface-container-low border border-outline-variant font-mono text-mono-sm text-on-surface-variant whitespace-nowrap">
+            <span className="ml-1 inline-flex items-center gap-1 px-2 py-1 rounded bg-accent-blue-soft/80 border border-accent-blue/30 font-label text-label-sm text-accent-blue whitespace-nowrap">
               <span
                 className="material-symbols-outlined text-[14px] animate-spin"
                 aria-hidden="true"
@@ -1415,7 +1532,7 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
               </span>
               <span>
                 {localPdfState === 'downloading_drive'
-                  ? `Fetching Drive${
+                  ? `Downloading${
                       driveTransferProgress ? ` ${driveTransferProgress.percent}%` : '...'
                     }`
                   : 'Loading PDF...'}
@@ -1427,13 +1544,29 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
             <>
               <div className="h-5 w-px bg-outline-variant mx-gutter-xs" />
 
-              {/* Cloud Saved / Sync to Google Drive Indicator */}
-              {activeDoc.driveFileId ? (
+              {/* Distinct Document Sync Status Indicators: Uploading / Cloud Saved / Sync Failed / Local Only */}
+              {driveSyncing ? (
+                <span
+                  title="Uploading PDF binary to Google Drive"
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded bg-accent-blue-soft text-accent-blue font-label text-label-sm whitespace-nowrap"
+                >
+                  <span
+                    className="material-symbols-outlined text-[14px] animate-spin"
+                    aria-hidden="true"
+                  >
+                    progress_activity
+                  </span>
+                  <span>
+                    Uploading
+                    {driveTransferProgress ? ` ${driveTransferProgress.percent}%` : '...'}
+                  </span>
+                </span>
+              ) : activeDoc.driveFileId ? (
                 <span
                   title={
                     activeDoc.editedDriveFileId
-                      ? `Original & Edited v${activeDoc.editedVersionCount ?? 1} saved in Google Drive`
-                      : `Original PDF saved in Google Drive (${googleDrive.folderName})`
+                      ? `Original & Edited v${activeDoc.editedVersionCount ?? 1} verified in Google Drive (${googleDrive.folderName})`
+                      : `Original PDF verified and saved in Google Drive (${googleDrive.folderName})`
                   }
                   className="inline-flex items-center gap-1 px-2 py-1 rounded bg-success-container/70 text-success font-label text-label-sm whitespace-nowrap"
                 >
@@ -1444,26 +1577,59 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
                     Cloud Saved{activeDoc.editedVersionCount ? ` · v${activeDoc.editedVersionCount}` : ''}
                   </span>
                 </span>
-              ) : (
-                googleDrive.isConfigured && (
-                  <button
-                    type="button"
-                    disabled={driveSyncing}
-                    onClick={() => void handleSyncActivePdfToDrive()}
-                    title="Upload this local PDF to your Google Drive for cross-device access"
-                    className="inline-flex items-center gap-1 px-2 py-1 rounded border border-outline-variant bg-surface-container-low text-primary hover:border-primary font-label text-label-sm cursor-pointer whitespace-nowrap disabled:opacity-50"
+              ) : activeDoc.uploadStatus === 'sync_failed' ||
+                activeDoc.cloudSyncStatus === 'error' ||
+                Boolean(driveStatusError) ? (
+                <div className="inline-flex items-center gap-1">
+                  <span
+                    title="Google Drive upload failed; local PDF copy is safely retained in this browser"
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded bg-error-container/70 text-error font-label text-label-sm whitespace-nowrap"
                   >
-                    <span
-                      className={`material-symbols-outlined text-[14px] ${
-                        driveSyncing ? 'animate-spin' : ''
-                      }`}
-                      aria-hidden="true"
-                    >
-                      {driveSyncing ? 'progress_activity' : 'cloud_upload'}
+                    <span className="material-symbols-outlined text-[14px]" aria-hidden="true">
+                      cloud_off
                     </span>
-                    <span>{driveSyncing ? 'Syncing...' : 'Sync to Drive'}</span>
-                  </button>
-                )
+                    <span className="hidden sm:inline">Sync Failed</span>
+                  </span>
+                  {googleDrive.isConfigured && (
+                    <button
+                      type="button"
+                      disabled={driveSyncing}
+                      onClick={() => void handleSyncActivePdfToDrive()}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded bg-primary text-on-primary hover:bg-primary-container font-label text-label-sm cursor-pointer whitespace-nowrap disabled:opacity-50"
+                    >
+                      <span className="material-symbols-outlined text-[14px]" aria-hidden="true">
+                        refresh
+                      </span>
+                      <span>Retry Upload</span>
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <div className="inline-flex items-center gap-1">
+                  <span
+                    title="Stored only in this browser (IndexedDB); does not sync across devices until uploaded to Google Drive"
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded bg-warning-container/70 text-warning font-label text-label-sm whitespace-nowrap"
+                  >
+                    <span className="material-symbols-outlined text-[14px]" aria-hidden="true">
+                      hard_drive
+                    </span>
+                    <span className="hidden sm:inline">Local Only</span>
+                  </span>
+                  {googleDrive.isConfigured && (
+                    <button
+                      type="button"
+                      disabled={driveSyncing}
+                      onClick={() => void handleSyncActivePdfToDrive()}
+                      title="Upload this local PDF to your Google Drive for cross-device access"
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded border border-outline-variant bg-surface-container-low text-primary hover:border-primary font-label text-label-sm cursor-pointer whitespace-nowrap disabled:opacity-50"
+                    >
+                      <span className="material-symbols-outlined text-[14px]" aria-hidden="true">
+                        cloud_upload
+                      </span>
+                      <span>Upload to Drive</span>
+                    </button>
+                  )}
+                </div>
               )}
 
               {/* Edit Mode Toggle */}
@@ -2053,6 +2219,21 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
             docId={activeDoc.id}
             filename={activeDoc.filename}
             pdfBlob={localPdfBlob}
+            cloudSyncStatus={
+              driveSyncing
+                ? 'uploading'
+                : activeDoc.driveFileId
+                ? 'cloud_saved'
+                : activeDoc.uploadStatus === 'sync_failed' ||
+                  activeDoc.cloudSyncStatus === 'error' ||
+                  Boolean(driveStatusError)
+                ? 'error'
+                : 'local_only'
+            }
+            driveFileId={activeDoc.driveFileId}
+            driveFolderName={googleDrive.folderName}
+            editedVersionCount={activeDoc.editedVersionCount}
+            isDriveUploading={driveSyncing}
             zoomPercent={zoomPercent}
             fitToWidth={fitToWidth}
             activeTool={activeTool}
@@ -2077,22 +2258,12 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
             onUpdateEdit={pdfEdit.updateEditOperation}
             onClickAddTextAt={handleClickAddTextAt}
             onClickOcrBlock={handleClickOcrBlock}
-            onTogglePageBookmark={(pageNumber) => {
-              const pageMeta = activeDoc.pages.find((p) => p.pageNumber === pageNumber);
-              const targetParaId =
-                pageMeta?.paragraphs[0]?.id ?? `${activeDoc.id}-p${pageNumber}-para-1`;
-              onToggleBookmark(activeDoc.id, pageNumber, targetParaId);
-            }}
-            onClearPageAnnotations={(pageNumber) => {
-              onClearParagraphAnnotations(activeDoc.id, pageNumber, '*');
-            }}
-            onAddStroke={(pageNumber, points) => onAddStroke(activeDoc.id, pageNumber, points)}
-            onClearStrokes={(pageNumber) => onClearStrokes(activeDoc.id, pageNumber)}
+            onTogglePageBookmark={handleTogglePdfPageBookmark}
+            onClearPageAnnotations={handleClearPdfPageAnnotations}
+            onAddStroke={handleAddPdfStroke}
+            onClearStrokes={handleClearPdfStrokes}
             onFocusCard={onFocusCard}
-            onSwitchToAnnotatedView={() => {
-              setEditMode(false);
-              setViewOriginalPdf(false);
-            }}
+            onSwitchToAnnotatedView={handleSwitchToAnnotatedView}
             onReattachLocalPdf={handleReattachLocalPdf}
             reattachingPdf={reattachingPdf}
           />
@@ -2116,6 +2287,7 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
               onPointerDown={handleDrawPointerDown}
               onPointerMove={handleDrawPointerMove}
               onPointerUp={handleDrawPointerUp}
+              onPointerCancel={handleDrawPointerUp}
               className={`absolute inset-0 w-full h-full z-10 ${
                 activeTool === 'draw'
                   ? 'cursor-crosshair pointer-events-auto touch-none'
@@ -2279,7 +2451,11 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
                     </span>
                     {renderAnnotatedText(paragraph, searchQuery)}
                   </p>
-                  <div className="mt-1 hidden group-hover:flex items-center justify-end gap-2">
+                  <div
+                    className={`mt-1 ${
+                      isSelectedPara ? 'flex' : 'hidden group-hover:flex'
+                    } items-center justify-end gap-2`}
+                  >
                     {paragraph.annotations.length > 0 && (
                       <button
                         type="button"

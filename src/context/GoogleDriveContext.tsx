@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import {
   clearCachedDriveFolders,
   clearInMemoryDriveToken,
@@ -7,12 +7,14 @@ import {
   DriveApiError,
   DriveAuthError,
   DriveFileSummary,
+  DriveListedFile,
   DriveTransferProgress,
   getInMemoryDriveToken,
   GOOGLE_DRIVE_SCOPE,
   isDriveTokenValid,
   isGoogleDriveConfigured,
   LAWYER_TEXT_DRIVE_FOLDER_NAME,
+  listLawyerTextDriveFiles,
   requestGoogleDriveToken,
   revokeGoogleDriveAccess,
   uploadPdfResumableToDrive,
@@ -36,12 +38,26 @@ export interface GoogleDriveContextValue {
   error: string | null;
   folderName: string;
   scope: string;
+  driveFiles: DriveListedFile[];
+  driveFilesLoading: boolean;
+  driveFilesLoadingMore: boolean;
+  driveFilesError: string | null;
+  driveFilesNextPageToken: string | null;
   connectDrive: (options?: {
     prompt?: '' | 'consent' | 'select_account';
   }) => Promise<string | null>;
   disconnectDrive: () => Promise<void>;
   clearError: () => void;
   ensureAccessToken: (options?: { interactive?: boolean }) => Promise<string>;
+  refreshDriveFiles: (options?: {
+    interactive?: boolean;
+    searchQuery?: string;
+    onlyLawyerTextFolder?: boolean;
+  }) => Promise<DriveListedFile[]>;
+  loadMoreDriveFiles: (options?: {
+    searchQuery?: string;
+    onlyLawyerTextFolder?: boolean;
+  }) => Promise<DriveListedFile[]>;
   uploadPdfToDrive: (
     pdfSource: Blob,
     filename: string,
@@ -77,12 +93,21 @@ export const GoogleDriveProvider: React.FC<{ children: React.ReactNode }> = ({ c
   const [expiresAtMs, setExpiresAtMs] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  // Clear in-memory Drive token & folder cache whenever Firebase user logs out or switches
+  const [driveFiles, setDriveFiles] = useState<DriveListedFile[]>([]);
+  const [driveFilesLoading, setDriveFilesLoading] = useState(false);
+  const [driveFilesLoadingMore, setDriveFilesLoadingMore] = useState(false);
+  const [driveFilesError, setDriveFilesError] = useState<string | null>(null);
+  const [driveFilesNextPageToken, setDriveFilesNextPageToken] = useState<string | null>(null);
+
+  // Clear in-memory Drive token, folder cache & listed files whenever Firebase user logs out or switches
   useEffect(() => {
     clearInMemoryDriveToken();
     clearCachedDriveFolders();
     setExpiresAtMs(null);
     setError(null);
+    setDriveFiles([]);
+    setDriveFilesError(null);
+    setDriveFilesNextPageToken(null);
     setStatus(isConfigured ? 'disconnected' : 'not_configured');
   }, [firebaseUid, isConfigured]);
 
@@ -144,56 +169,6 @@ export const GoogleDriveProvider: React.FC<{ children: React.ReactNode }> = ({ c
     throw new Error(message);
   }, []);
 
-  const connectDrive = useCallback(
-    async (options?: { prompt?: '' | 'consent' | 'select_account' }): Promise<string | null> => {
-      if (!isConfigured) {
-        const msg =
-          'Google Drive OAuth Client ID (VITE_GOOGLE_CLIENT_ID) is not configured in this environment.';
-        setStatus('not_configured');
-        setError(msg);
-        return null;
-      }
-
-      setError(null);
-      setStatus('connecting');
-      try {
-        const tokenState = await requestGoogleDriveToken({
-          firebaseUid,
-          loginHint: firebaseEmail,
-          prompt: options?.prompt ?? 'consent',
-        });
-        setExpiresAtMs(tokenState.expiresAtMs);
-        setStatus('connected');
-        setError(null);
-        return tokenState.accessToken;
-      } catch (err) {
-        if (err instanceof DriveAuthError) {
-          if (err.code === 'access_denied' || err.code === 'popup_closed') {
-            setStatus('disconnected');
-          } else if (err.code === 'not_configured') {
-            setStatus('not_configured');
-          } else {
-            setStatus('error');
-          }
-          setError(err.message);
-          return null;
-        }
-        setStatus('error');
-        setError(err instanceof Error ? err.message : 'Unable to connect Google Drive.');
-        return null;
-      }
-    },
-    [isConfigured, firebaseUid, firebaseEmail]
-  );
-
-  const disconnectDrive = useCallback(async (): Promise<void> => {
-    setError(null);
-    await revokeGoogleDriveAccess();
-    clearCachedDriveFolders();
-    setExpiresAtMs(null);
-    setStatus(isConfigured ? 'disconnected' : 'not_configured');
-  }, [isConfigured]);
-
   const ensureAccessToken = useCallback(
     async (options?: { interactive?: boolean }): Promise<string> => {
       if (!isConfigured) {
@@ -242,6 +217,151 @@ export const GoogleDriveProvider: React.FC<{ children: React.ReactNode }> = ({ c
     [isConfigured, firebaseUid, firebaseEmail, handleDriveFailure]
   );
 
+  const refreshDriveFilesWithToken = useCallback(
+    async (
+      token: string,
+      options?: { searchQuery?: string; onlyLawyerTextFolder?: boolean }
+    ): Promise<DriveListedFile[]> => {
+      setDriveFilesLoading(true);
+      setDriveFilesError(null);
+      try {
+        const page = await listLawyerTextDriveFiles(token, {
+          userId: firebaseUid ?? undefined,
+          pageSize: 25,
+          searchQuery: options?.searchQuery,
+          onlyLawyerTextFolder: options?.onlyLawyerTextFolder,
+        });
+        setDriveFiles(page.files);
+        setDriveFilesNextPageToken(page.nextPageToken);
+        setDriveFilesError(null);
+        return page.files;
+      } catch (err) {
+        const msg =
+          err instanceof Error ? err.message : 'Unable to load files from Google Drive.';
+        setDriveFilesError(msg);
+        return handleDriveFailure(err);
+      } finally {
+        setDriveFilesLoading(false);
+      }
+    },
+    [firebaseUid, handleDriveFailure]
+  );
+
+  const refreshDriveFiles = useCallback(
+    async (options?: {
+      interactive?: boolean;
+      searchQuery?: string;
+      onlyLawyerTextFolder?: boolean;
+    }): Promise<DriveListedFile[]> => {
+      setDriveFilesError(null);
+      try {
+        const token = await ensureAccessToken({ interactive: options?.interactive ?? false });
+        return await refreshDriveFilesWithToken(token, {
+          searchQuery: options?.searchQuery,
+          onlyLawyerTextFolder: options?.onlyLawyerTextFolder,
+        });
+      } catch (err) {
+        const msg =
+          err instanceof Error ? err.message : 'Unable to load files from Google Drive.';
+        setDriveFilesError(msg);
+        throw err;
+      }
+    },
+    [ensureAccessToken, refreshDriveFilesWithToken]
+  );
+
+  const loadMoreDriveFiles = useCallback(
+    async (options?: {
+      searchQuery?: string;
+      onlyLawyerTextFolder?: boolean;
+    }): Promise<DriveListedFile[]> => {
+      if (!driveFilesNextPageToken) return driveFiles;
+      setDriveFilesLoadingMore(true);
+      setDriveFilesError(null);
+      try {
+        const token = await ensureAccessToken({ interactive: false });
+        const page = await listLawyerTextDriveFiles(token, {
+          userId: firebaseUid ?? undefined,
+          pageSize: 25,
+          pageToken: driveFilesNextPageToken,
+          searchQuery: options?.searchQuery,
+          onlyLawyerTextFolder: options?.onlyLawyerTextFolder,
+        });
+        let combined: DriveListedFile[] = [];
+        setDriveFiles((prev) => {
+          const seen = new Set(prev.map((f) => f.id));
+          combined = [...prev, ...page.files.filter((f) => !seen.has(f.id))];
+          return combined;
+        });
+        setDriveFilesNextPageToken(page.nextPageToken);
+        return combined;
+      } catch (err) {
+        const msg =
+          err instanceof Error ? err.message : 'Unable to load more files from Google Drive.';
+        setDriveFilesError(msg);
+        return handleDriveFailure(err);
+      } finally {
+        setDriveFilesLoadingMore(false);
+      }
+    },
+    [driveFiles, driveFilesNextPageToken, ensureAccessToken, firebaseUid, handleDriveFailure]
+  );
+
+  const connectDrive = useCallback(
+    async (options?: { prompt?: '' | 'consent' | 'select_account' }): Promise<string | null> => {
+      if (!isConfigured) {
+        const msg =
+          'Google Drive OAuth Client ID (VITE_GOOGLE_CLIENT_ID) is not configured in this environment.';
+        setStatus('not_configured');
+        setError(msg);
+        return null;
+      }
+
+      setError(null);
+      setStatus('connecting');
+      try {
+        const tokenState = await requestGoogleDriveToken({
+          firebaseUid,
+          loginHint: firebaseEmail,
+          prompt: options?.prompt ?? 'consent',
+        });
+        setExpiresAtMs(tokenState.expiresAtMs);
+        setStatus('connected');
+        setError(null);
+        // Immediately load the user's Lawyer Text Drive files after connecting
+        void refreshDriveFilesWithToken(tokenState.accessToken).catch(() => {});
+        return tokenState.accessToken;
+      } catch (err) {
+        if (err instanceof DriveAuthError) {
+          if (err.code === 'access_denied' || err.code === 'popup_closed') {
+            setStatus('disconnected');
+          } else if (err.code === 'not_configured') {
+            setStatus('not_configured');
+          } else {
+            setStatus('error');
+          }
+          setError(err.message);
+          return null;
+        }
+        setStatus('error');
+        setError(err instanceof Error ? err.message : 'Unable to connect Google Drive.');
+        return null;
+      }
+    },
+    [isConfigured, firebaseUid, firebaseEmail, refreshDriveFilesWithToken]
+  );
+
+  const disconnectDrive = useCallback(async (): Promise<void> => {
+    setError(null);
+    await revokeGoogleDriveAccess();
+    clearCachedDriveFolders();
+    setExpiresAtMs(null);
+    setDriveFiles([]);
+    setDriveFilesError(null);
+    setDriveFilesNextPageToken(null);
+    setStatus(isConfigured ? 'disconnected' : 'not_configured');
+  }, [isConfigured]);
+
   const uploadPdfToDrive = useCallback(
     async (
       pdfSource: Blob,
@@ -262,6 +382,17 @@ export const GoogleDriveProvider: React.FC<{ children: React.ReactNode }> = ({ c
           onProgress: options?.onProgress,
         });
         setError(null);
+        // Prepend verified file into the in-memory Drive file list immediately
+        const listedEntry: DriveListedFile = {
+          ...uploaded,
+          parents: uploaded.folderId ? [uploaded.folderId] : undefined,
+          appProperties: options?.appProperties,
+          isEditedVersion:
+            options?.appProperties?.lawyerTextKind === 'edited_version' ||
+            /_edited_v\d+\.pdf$/i.test(uploaded.name),
+          verified: true,
+        };
+        setDriveFiles((prev) => [listedEntry, ...prev.filter((f) => f.id !== uploaded.id)]);
         return uploaded;
       } catch (err) {
         return handleDriveFailure(err);
@@ -299,6 +430,7 @@ export const GoogleDriveProvider: React.FC<{ children: React.ReactNode }> = ({ c
       const token = await ensureAccessToken({ interactive: options?.interactive ?? false });
       try {
         await deleteDriveFile(token, fileId);
+        setDriveFiles((prev) => prev.filter((f) => f.id !== fileId));
         setError(null);
       } catch (err) {
         handleDriveFailure(err);
@@ -307,30 +439,61 @@ export const GoogleDriveProvider: React.FC<{ children: React.ReactNode }> = ({ c
     [ensureAccessToken, handleDriveFailure]
   );
 
+  const clearError = useCallback(() => {
+    setError(null);
+    setDriveFilesError(null);
+  }, []);
+
   const isConnected = status === 'connected' && isDriveTokenValid(firebaseUid);
 
-  return (
-    <GoogleDriveContext.Provider
-      value={{
-        isConfigured,
-        status,
-        isConnected,
-        expiresAtMs,
-        error,
-        folderName: LAWYER_TEXT_DRIVE_FOLDER_NAME,
-        scope: GOOGLE_DRIVE_SCOPE,
-        connectDrive,
-        disconnectDrive,
-        clearError: () => setError(null),
-        ensureAccessToken,
-        uploadPdfToDrive,
-        downloadPdfFromDriveWithAuth,
-        deleteDriveFileWithAuth,
-      }}
-    >
-      {children}
-    </GoogleDriveContext.Provider>
+  const value = useMemo<GoogleDriveContextValue>(
+    () => ({
+      isConfigured,
+      status,
+      isConnected,
+      expiresAtMs,
+      error,
+      folderName: LAWYER_TEXT_DRIVE_FOLDER_NAME,
+      scope: GOOGLE_DRIVE_SCOPE,
+      driveFiles,
+      driveFilesLoading,
+      driveFilesLoadingMore,
+      driveFilesError,
+      driveFilesNextPageToken,
+      connectDrive,
+      disconnectDrive,
+      clearError,
+      ensureAccessToken,
+      refreshDriveFiles,
+      loadMoreDriveFiles,
+      uploadPdfToDrive,
+      downloadPdfFromDriveWithAuth,
+      deleteDriveFileWithAuth,
+    }),
+    [
+      isConfigured,
+      status,
+      isConnected,
+      expiresAtMs,
+      error,
+      driveFiles,
+      driveFilesLoading,
+      driveFilesLoadingMore,
+      driveFilesError,
+      driveFilesNextPageToken,
+      connectDrive,
+      disconnectDrive,
+      clearError,
+      ensureAccessToken,
+      refreshDriveFiles,
+      loadMoreDriveFiles,
+      uploadPdfToDrive,
+      downloadPdfFromDriveWithAuth,
+      deleteDriveFileWithAuth,
+    ]
   );
+
+  return <GoogleDriveContext.Provider value={value}>{children}</GoogleDriveContext.Provider>;
 };
 
 export function useGoogleDrive(): GoogleDriveContextValue {

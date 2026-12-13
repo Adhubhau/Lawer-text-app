@@ -1,4 +1,4 @@
-import React, { useRef } from 'react';
+import React, { useEffect, useRef } from 'react';
 import {
   getCssFontFamily,
   OcrRecognizedBlock,
@@ -48,6 +48,14 @@ export const PdfPageEditLayer: React.FC<PdfPageEditLayerProps> = ({
   onClickOcrBlock,
 }) => {
   const layerRef = useRef<HTMLDivElement | null>(null);
+  const activePointerCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      activePointerCleanupRef.current?.();
+      activePointerCleanupRef.current = null;
+    };
+  }, []);
 
   const handleLayerBackgroundClick = (e: React.MouseEvent<HTMLDivElement>) => {
     if (!editMode) return;
@@ -75,6 +83,8 @@ export const PdfPageEditLayer: React.FC<PdfPageEditLayerProps> = ({
     e.preventDefault();
     onSelectEdit(edit.id);
 
+    activePointerCleanupRef.current?.();
+
     const startClientX = e.clientX;
     const startClientY = e.clientY;
     const startX = edit.x;
@@ -90,9 +100,17 @@ export const PdfPageEditLayer: React.FC<PdfPageEditLayerProps> = ({
       onUpdateEdit(edit.id, { x: nextX, y: nextY }, false);
     };
 
-    const onUp = (upEvent: PointerEvent) => {
+    const cleanup = () => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onCancel);
+      if (activePointerCleanupRef.current === cleanup) {
+        activePointerCleanupRef.current = null;
+      }
+    };
+
+    const onUp = (upEvent: PointerEvent) => {
+      cleanup();
       const dx = (upEvent.clientX - startClientX) / safeW;
       const dy = (upEvent.clientY - startClientY) / safeH;
       if (Math.abs(dx) > 0.001 || Math.abs(dy) > 0.001) {
@@ -102,8 +120,14 @@ export const PdfPageEditLayer: React.FC<PdfPageEditLayerProps> = ({
       }
     };
 
+    const onCancel = () => {
+      cleanup();
+    };
+
+    activePointerCleanupRef.current = cleanup;
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onCancel);
   };
 
   const startResizeWidth = (
@@ -115,6 +139,8 @@ export const PdfPageEditLayer: React.FC<PdfPageEditLayerProps> = ({
     e.preventDefault();
     onSelectEdit(edit.id);
 
+    activePointerCleanupRef.current?.();
+
     const startClientX = e.clientX;
     const startWidth = edit.width;
     const safeW = Math.max(1, pageWidthCss);
@@ -125,16 +151,30 @@ export const PdfPageEditLayer: React.FC<PdfPageEditLayerProps> = ({
       onUpdateEdit(edit.id, { width: nextWidth }, false);
     };
 
-    const onUp = (upEvent: PointerEvent) => {
+    const cleanup = () => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onCancel);
+      if (activePointerCleanupRef.current === cleanup) {
+        activePointerCleanupRef.current = null;
+      }
+    };
+
+    const onUp = (upEvent: PointerEvent) => {
+      cleanup();
       const dw = (upEvent.clientX - startClientX) / safeW;
       const nextWidth = Math.max(0.08, Math.min(1 - edit.x, startWidth + dw));
       onUpdateEdit(edit.id, { width: nextWidth }, true);
     };
 
+    const onCancel = () => {
+      cleanup();
+    };
+
+    activePointerCleanupRef.current = cleanup;
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onCancel);
   };
 
   // Track which OCR blocks already have an active replacement edit so we don't duplicate

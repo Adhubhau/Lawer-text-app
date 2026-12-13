@@ -1,4 +1,5 @@
 import { PdfEditSessionState } from '../../types/pdfEditor';
+import { validateStoredPdfBlob } from './pdfStorageProvider';
 
 const EDIT_DB_NAME = 'lawyer_text_pdf_edits_v1';
 const EDIT_DB_VERSION = 1;
@@ -53,6 +54,21 @@ function openEditDb(): Promise<IDBDatabase> {
   });
 }
 
+function formatEditStorageError(error: unknown, fallback: string): string {
+  const name =
+    typeof error === 'object' && error !== null && 'name' in error
+      ? String((error as { name?: unknown }).name ?? '')
+      : '';
+  const message = error instanceof Error ? error.message : String(error ?? '');
+  if (name === 'QuotaExceededError' || /quota/i.test(message)) {
+    return 'Browser local storage is full. Delete unused local PDFs or clear old edits to free space.';
+  }
+  if (name === 'SecurityError' || /security|permission/i.test(message)) {
+    return 'Browser blocked local IndexedDB access. Allow site storage or exit strict private browsing mode.';
+  }
+  return message || fallback;
+}
+
 /**
  * Per-user IndexedDB storage for PDF editing sessions and separate saved edited PDF binaries.
  * Strictly isolated by ownerId and NEVER overwrites the original PDF in lawyer_text_pdf_vault_v1.
@@ -76,10 +92,20 @@ export const pdfEditStorage = {
         req.onerror = () => reject(req.error);
       });
 
-      if (!record || record.ownerId !== userId) return null;
+      if (!record || record.ownerId !== userId || !Array.isArray(record.edits)) return null;
       const { recordKey: _ignored, ...session } = record;
       void _ignored;
-      return session;
+      return {
+        ...session,
+        edits: record.edits,
+        ocrBlocksByPage:
+          record.ocrBlocksByPage && typeof record.ocrBlocksByPage === 'object'
+            ? record.ocrBlocksByPage
+            : {},
+        scannedPages: Array.isArray(record.scannedPages) ? record.scannedPages : [],
+      };
+    } catch {
+      return null;
     } finally {
       db.close();
     }
@@ -103,6 +129,8 @@ export const pdfEditStorage = {
         tx.onerror = () => reject(tx.error ?? new Error('Unable to save PDF edit state.'));
         tx.onabort = () => reject(tx.error ?? new Error('PDF edit save aborted.'));
       });
+    } catch (error) {
+      throw new Error(formatEditStorageError(error, 'Unable to save PDF edit state.'));
     } finally {
       db.close();
     }
@@ -141,6 +169,8 @@ export const pdfEditStorage = {
         tx.onabort = () => reject(tx.error ?? new Error('Edited PDF save aborted.'));
       });
       return { sizeBytes: blob.size, savedAt };
+    } catch (error) {
+      throw new Error(formatEditStorageError(error, 'Unable to store edited PDF version.'));
     } finally {
       db.close();
     }
@@ -164,7 +194,11 @@ export const pdfEditStorage = {
         req.onerror = () => reject(req.error);
       });
       if (!record || record.ownerId !== userId) return null;
+      const validation = await validateStoredPdfBlob(record.blob);
+      if (!validation.valid) return null;
       return record.blob;
+    } catch {
+      return null;
     } finally {
       db.close();
     }

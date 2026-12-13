@@ -57,6 +57,20 @@ export interface DriveFileSummary {
   size: number;
   modifiedTime?: string;
   folderId?: string;
+  verified?: boolean;
+}
+
+export interface DriveListedFile extends DriveFileSummary {
+  parents?: string[];
+  appProperties?: Record<string, string>;
+  webViewLink?: string;
+  isEditedVersion?: boolean;
+}
+
+export interface DriveFileListPage {
+  files: DriveListedFile[];
+  nextPageToken: string | null;
+  folderId: string | null;
 }
 
 export interface DriveTransferProgress {
@@ -231,6 +245,125 @@ function isValidDriveId(id: string): boolean {
   return typeof id === 'string' && id.length >= 1 && id.length <= 200 && /^[a-zA-Z0-9_-]+$/.test(id);
 }
 
+function escapeDriveQueryLiteral(value: string): string {
+  return value.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+}
+
+/**
+ * Lists PDF files accessible to Lawyer Text via Google Drive API v3 `files.list`
+ * with pagination (`nextPageToken`). Under the `drive.file` OAuth scope, Google Drive
+ * returns only files created or opened with Lawyer Text.
+ */
+export async function listLawyerTextDriveFiles(
+  accessToken: string,
+  options?: {
+    userId?: string;
+    pageSize?: number;
+    pageToken?: string;
+    searchQuery?: string;
+    onlyLawyerTextFolder?: boolean;
+    fetchImpl?: FetchLike;
+  }
+): Promise<DriveFileListPage> {
+  const fetchFn = options?.fetchImpl ?? fetch;
+  const pageSize = Math.max(1, Math.min(100, Math.round(options?.pageSize ?? 25)));
+
+  let folderId: string | null = cachedFolderIdByUser.get(options?.userId || 'default') ?? null;
+
+  if (options?.onlyLawyerTextFolder) {
+    try {
+      folderId = await findOrCreateLawyerTextFolder(accessToken, {
+        userId: options?.userId,
+        fetchImpl: fetchFn,
+      });
+    } catch (err) {
+      if (err instanceof DriveApiError) throw err;
+    }
+  }
+
+  const clauses: string[] = ["trashed = false", "mimeType = 'application/pdf'"];
+  if (options?.onlyLawyerTextFolder && folderId && isValidDriveId(folderId)) {
+    clauses.push(`'${folderId}' in parents`);
+  }
+  const trimmedSearch = options?.searchQuery?.trim();
+  if (trimmedSearch) {
+    clauses.push(`name contains '${escapeDriveQueryLiteral(trimmedSearch.slice(0, 120))}'`);
+  }
+
+  const params = new URLSearchParams({
+    q: clauses.join(' and '),
+    orderBy: 'modifiedTime desc',
+    pageSize: String(pageSize),
+    spaces: 'drive',
+    fields:
+      'nextPageToken,files(id,name,mimeType,size,modifiedTime,parents,appProperties,webViewLink)',
+  });
+  if (options?.pageToken) {
+    params.set('pageToken', options.pageToken);
+  }
+
+  let res: Response;
+  try {
+    res = await fetchFn(`${DRIVE_FILES_ENDPOINT}?${params.toString()}`, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+      },
+    });
+  } catch {
+    throw new DriveApiError(
+      'network_error',
+      'Network error while loading files from Google Drive. Check your connection and retry.',
+      { retryable: true }
+    );
+  }
+
+  if (!res.ok) {
+    throw await parseDriveErrorResponse(res, 'Unable to list files from Google Drive');
+  }
+
+  const json = (await res.json()) as {
+    nextPageToken?: string;
+    files?: Array<{
+      id?: string;
+      name?: string;
+      mimeType?: string;
+      size?: string | number;
+      modifiedTime?: string;
+      parents?: string[];
+      appProperties?: Record<string, string>;
+      webViewLink?: string;
+    }>;
+  };
+
+  const files: DriveListedFile[] = [];
+  for (const raw of json.files ?? []) {
+    if (!raw.id || !isValidDriveId(raw.id)) continue;
+    const name = raw.name || 'Document.pdf';
+    const isEditedVersion =
+      raw.appProperties?.lawyerTextKind === 'edited_version' || /_edited_v\d+\.pdf$/i.test(name);
+    files.push({
+      id: raw.id,
+      name,
+      mimeType: raw.mimeType || 'application/pdf',
+      size: Number(raw.size ?? 0),
+      modifiedTime: raw.modifiedTime,
+      folderId: raw.parents?.[0],
+      parents: raw.parents,
+      appProperties: raw.appProperties,
+      webViewLink: raw.webViewLink,
+      isEditedVersion,
+      verified: true,
+    });
+  }
+
+  return {
+    files,
+    nextPageToken: typeof json.nextPageToken === 'string' && json.nextPageToken ? json.nextPageToken : null,
+    folderId,
+  };
+}
+
 /**
  * Finds or creates the "Lawyer Text" folder in the authenticated user's Google Drive.
  * Only sees/creates folders created by this app under drive.file scope.
@@ -332,9 +465,140 @@ export async function findOrCreateLawyerTextFolder(
 }
 
 /**
+ * Multipart upload fallback (Google Drive v3 `uploadType=multipart`) for PDFs <= 5 MB
+ * when a browser/proxy strips the resumable `Location` response header.
+ */
+async function uploadPdfMultipartToDrive(
+  accessToken: string,
+  pdfSource: Blob,
+  metadata: Record<string, unknown>,
+  safeName: string,
+  folderId: string,
+  totalBytes: number,
+  fetchFn: FetchLike,
+  onProgress?: (progress: DriveTransferProgress) => void
+): Promise<DriveFileSummary> {
+  const boundary = `lawyer_text_boundary_${Date.now().toString(36)}_${Math.random()
+    .toString(36)
+    .slice(2, 10)}`;
+
+  onProgress?.({
+    percent: 30,
+    loadedBytes: 0,
+    totalBytes,
+    stage: 'Uploading PDF via Google Drive multipart transfer...',
+  });
+
+  const multipartBody = new Blob([
+    `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n`,
+    JSON.stringify(metadata),
+    `\r\n--${boundary}\r\nContent-Type: application/pdf\r\n\r\n`,
+    pdfSource,
+    `\r\n--${boundary}--`,
+  ]);
+
+  let res: Response;
+  try {
+    res = await fetchFn(
+      `${DRIVE_UPLOAD_ENDPOINT}?uploadType=multipart&fields=id,name,mimeType,size,modifiedTime,parents`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': `multipart/related; boundary=${boundary}`,
+        },
+        body: multipartBody,
+      }
+    );
+  } catch {
+    throw new DriveApiError(
+      'network_error',
+      'Network error while uploading PDF to Google Drive. Check your connection and retry.',
+      { retryable: true }
+    );
+  }
+
+  if (!res.ok) {
+    throw await parseDriveErrorResponse(res, 'Failed to upload PDF to Google Drive');
+  }
+
+  const fileJson = (await res.json()) as {
+    id?: string;
+    name?: string;
+    mimeType?: string;
+    size?: string | number;
+    modifiedTime?: string;
+    parents?: string[];
+  };
+  if (!fileJson.id || !isValidDriveId(fileJson.id)) {
+    throw new DriveApiError(
+      'upload_failed',
+      'Google Drive multipart upload finished without returning a valid file ID.'
+    );
+  }
+
+  return {
+    id: fileJson.id,
+    name: fileJson.name || safeName,
+    mimeType: fileJson.mimeType || 'application/pdf',
+    size: Number(fileJson.size ?? totalBytes),
+    modifiedTime: fileJson.modifiedTime || new Date().toISOString(),
+    folderId: fileJson.parents?.[0] || folderId,
+  };
+}
+
+/**
+ * Verifies an uploaded file actually exists in Google Drive and is not trashed
+ * before marking it as Cloud Saved.
+ */
+async function verifyUploadedDriveFile(
+  accessToken: string,
+  uploaded: DriveFileSummary,
+  totalBytes: number,
+  fetchFn: FetchLike,
+  onProgress?: (progress: DriveTransferProgress) => void
+): Promise<DriveFileSummary> {
+  onProgress?.({
+    percent: 98,
+    loadedBytes: totalBytes,
+    totalBytes,
+    stage: 'Verifying uploaded PDF in Google Drive...',
+  });
+
+  const verifiedMeta = await getDriveFileMetadata(accessToken, uploaded.id, {
+    fetchImpl: fetchFn,
+  });
+
+  if (!verifiedMeta.id || verifiedMeta.trashed) {
+    throw new DriveApiError(
+      'upload_failed',
+      'Google Drive upload could not be verified (file missing or trashed after upload).'
+    );
+  }
+
+  onProgress?.({
+    percent: 100,
+    loadedBytes: totalBytes,
+    totalBytes,
+    stage: 'Verified and saved to Google Drive.',
+  });
+
+  return {
+    id: verifiedMeta.id,
+    name: verifiedMeta.name || uploaded.name,
+    mimeType: verifiedMeta.mimeType || uploaded.mimeType,
+    size: verifiedMeta.size > 0 ? verifiedMeta.size : uploaded.size || totalBytes,
+    modifiedTime: verifiedMeta.modifiedTime || uploaded.modifiedTime || new Date().toISOString(),
+    folderId: verifiedMeta.folderId || uploaded.folderId,
+    verified: true,
+  };
+}
+
+/**
  * Queries the current uploaded byte offset of an active Google Drive resumable upload session.
  */
 async function queryResumableUploadOffset(
+  accessToken: string,
   sessionUri: string,
   totalBytes: number,
   fetchFn: FetchLike
@@ -342,6 +606,7 @@ async function queryResumableUploadOffset(
   const statusRes = await fetchFn(sessionUri, {
     method: 'PUT',
     headers: {
+      Authorization: `Bearer ${accessToken}`,
       'Content-Range': `bytes */${totalBytes}`,
     },
   });
@@ -382,8 +647,9 @@ async function queryResumableUploadOffset(
 
 /**
  * Uploads a PDF binary to the user's Google Drive "Lawyer Text" folder using the
- * Google Drive v3 Resumable Upload protocol with chunked transfer, live progress,
- * 308 resume recovery, and exponential backoff retry on transient failures.
+ * Google Drive v3 Resumable Upload protocol (with automatic multipart fallback for <= 5 MB
+ * when the Location header is absent), live byte progress, 308 resume recovery,
+ * exponential backoff retries, and mandatory post-upload existence verification.
  */
 export async function uploadPdfResumableToDrive(
   accessToken: string,
@@ -428,7 +694,7 @@ export async function uploadPdfResumableToDrive(
     percent: 6,
     loadedBytes: 0,
     totalBytes,
-    stage: 'Initiating resumable upload session...',
+    stage: 'Initiating Google Drive upload session...',
   });
 
   const metadata: Record<string, unknown> = {
@@ -472,9 +738,29 @@ export async function uploadPdfResumableToDrive(
 
   const sessionUri = initRes.headers.get('Location');
   if (!sessionUri) {
+    // Fallback to Google Drive v3 multipart upload for PDFs <= 5 MB when Location header is withheld
+    if (totalBytes <= 5 * 1024 * 1024) {
+      const multipartSummary = await uploadPdfMultipartToDrive(
+        accessToken,
+        pdfSource,
+        metadata,
+        safeName,
+        folderId,
+        totalBytes,
+        fetchFn,
+        options?.onProgress
+      );
+      return verifyUploadedDriveFile(
+        accessToken,
+        multipartSummary,
+        totalBytes,
+        fetchFn,
+        options?.onProgress
+      );
+    }
     throw new DriveApiError(
       'upload_failed',
-      'Google Drive did not return a resumable upload URL (missing Location header).'
+      'Google Drive did not expose a resumable upload URL (missing Location header).'
     );
   }
 
@@ -494,6 +780,7 @@ export async function uploadPdfResumableToDrive(
         const putRes = await fetchFn(sessionUri, {
           method: 'PUT',
           headers: {
+            Authorization: `Bearer ${accessToken}`,
             'Content-Type': 'application/pdf',
             'Content-Range': contentRange,
           },
@@ -516,14 +803,7 @@ export async function uploadPdfResumableToDrive(
             );
           }
 
-          options?.onProgress?.({
-            percent: 100,
-            loadedBytes: totalBytes,
-            totalBytes,
-            stage: 'Saved to Google Drive.',
-          });
-
-          return {
+          const uploadedSummary: DriveFileSummary = {
             id: fileJson.id,
             name: fileJson.name || safeName,
             mimeType: fileJson.mimeType || 'application/pdf',
@@ -531,6 +811,14 @@ export async function uploadPdfResumableToDrive(
             modifiedTime: fileJson.modifiedTime || new Date().toISOString(),
             folderId: fileJson.parents?.[0] || folderId,
           };
+
+          return verifyUploadedDriveFile(
+            accessToken,
+            uploadedSummary,
+            totalBytes,
+            fetchFn,
+            options?.onProgress
+          );
         }
 
         if (putRes.status === 308) {
@@ -538,7 +826,7 @@ export async function uploadPdfResumableToDrive(
           offset = confirmedOffset > offset ? confirmedOffset : endExclusive;
           chunkSucceeded = true;
 
-          const pct = Math.min(97, Math.max(8, Math.round((offset / totalBytes) * 90) + 6));
+          const pct = Math.min(96, Math.max(8, Math.round((offset / totalBytes) * 88) + 6));
           options?.onProgress?.({
             percent: pct,
             loadedBytes: offset,
@@ -568,18 +856,23 @@ export async function uploadPdfResumableToDrive(
         await sleep(Math.min(4000, 500 * Math.pow(2, attempt - 1)));
 
         try {
-          const status = await queryResumableUploadOffset(sessionUri, totalBytes, fetchFn);
+          const status = await queryResumableUploadOffset(
+            accessToken,
+            sessionUri,
+            totalBytes,
+            fetchFn
+          );
           if (status.completed) {
-            options?.onProgress?.({
-              percent: 100,
-              loadedBytes: totalBytes,
+            return verifyUploadedDriveFile(
+              accessToken,
+              {
+                ...status.completed,
+                folderId: status.completed.folderId || folderId,
+              },
               totalBytes,
-              stage: 'Saved to Google Drive.',
-            });
-            return {
-              ...status.completed,
-              folderId: status.completed.folderId || folderId,
-            };
+              fetchFn,
+              options?.onProgress
+            );
           }
           if (status.nextOffset > offset) {
             offset = status.nextOffset;
@@ -657,36 +950,44 @@ export async function downloadPdfFromDrive(
       : options?.expectedSizeBytes ?? 0;
 
   let blob: Blob;
-  if (response.body && typeof response.body.getReader === 'function') {
-    const reader = response.body.getReader();
-    const chunks: BlobPart[] = [];
-    let loadedBytes = 0;
+  try {
+    if (response.body && typeof response.body.getReader === 'function') {
+      const reader = response.body.getReader();
+      const chunks: BlobPart[] = [];
+      let loadedBytes = 0;
 
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value) {
-        chunks.push(value);
-        loadedBytes += value.byteLength;
-        const pct =
-          totalBytes > 0
-            ? Math.min(96, Math.max(10, Math.round((loadedBytes / totalBytes) * 92) + 5))
-            : 50;
-        options?.onProgress?.({
-          percent: pct,
-          loadedBytes,
-          totalBytes,
-          stage:
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          chunks.push(value);
+          loadedBytes += value.byteLength;
+          const pct =
             totalBytes > 0
-              ? `Downloading from Google Drive (${Math.round((loadedBytes / totalBytes) * 100)}%)...`
-              : 'Downloading from Google Drive...',
-        });
+              ? Math.min(96, Math.max(10, Math.round((loadedBytes / totalBytes) * 92) + 5))
+              : 50;
+          options?.onProgress?.({
+            percent: pct,
+            loadedBytes,
+            totalBytes,
+            stage:
+              totalBytes > 0
+                ? `Downloading from Google Drive (${Math.round((loadedBytes / totalBytes) * 100)}%)...`
+                : 'Downloading from Google Drive...',
+          });
+        }
       }
+      blob = new Blob(chunks, { type: 'application/pdf' });
+    } else {
+      const buf = await response.arrayBuffer();
+      blob = new Blob([buf], { type: 'application/pdf' });
     }
-    blob = new Blob(chunks, { type: 'application/pdf' });
-  } else {
-    const buf = await response.arrayBuffer();
-    blob = new Blob([buf], { type: 'application/pdf' });
+  } catch {
+    throw new DriveApiError(
+      'network_error',
+      'Download from Google Drive was interrupted by a network drop. Please retry.',
+      { retryable: true }
+    );
   }
 
   // Validate downloaded file is a real PDF

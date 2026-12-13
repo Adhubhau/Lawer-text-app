@@ -6,8 +6,8 @@ import {
   PDFDocumentProxy,
   RenderingCancelledException,
   TextLayer,
-} from 'pdfjs-dist';
-import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
+} from 'pdfjs-dist/legacy/build/pdf.mjs';
+import pdfWorkerUrl from 'pdfjs-dist/legacy/build/pdf.worker.min.mjs?url';
 import { DocumentPage, DocumentParagraph } from '../../types/workspace';
 
 let workerConfigured = false;

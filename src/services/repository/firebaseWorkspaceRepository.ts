@@ -13,7 +13,12 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import { createEmptyMatter, createUserProjectId } from '../../data/initialWorkspace';
-import { CanvasCard, CanvasLink, LegalDocument } from '../../types/workspace';
+import {
+  CanvasCard,
+  CanvasLink,
+  DocumentUploadStatus,
+  LegalDocument,
+} from '../../types/workspace';
 import {
   auth,
   db,
@@ -55,6 +60,231 @@ function sanitizeIsoString(raw: unknown): string {
   return raw.trim().slice(0, 40);
 }
 
+function sanitizeUploadStatus(raw: unknown): DocumentUploadStatus | undefined {
+  if (raw === 'local_only' || raw === 'cloud_saved' || raw === 'sync_failed') {
+    return raw;
+  }
+  return undefined;
+}
+
+function sanitizeDriveIdList(raw: unknown, excludeId?: string): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const item of raw) {
+    const cleaned = sanitizeDriveId(item);
+    if (!cleaned || cleaned === excludeId || seen.has(cleaned)) continue;
+    seen.add(cleaned);
+    result.push(cleaned);
+    if (result.length >= 25) break;
+  }
+  return result;
+}
+
+export interface DocumentMetadataPayloadPair {
+  createPayload: Record<string, unknown>;
+  updatePayload: Record<string, unknown>;
+  metaChanged: boolean;
+  pageChanged: boolean;
+  safeCurrentPage: number;
+}
+
+/**
+ * Pure, deterministic mapper from a LegalDocument to Firestore document metadata payloads.
+ * Never includes PDF binary data or OAuth tokens, never overwrites an existing original
+ * driveFileId, and never marks uploadStatus as 'cloud_saved' without a valid driveFileId.
+ */
+export function buildFirestoreDocumentMetadataPayload(
+  userId: string,
+  projectId: string,
+  documentItem: LegalDocument,
+  existingDoc: Record<string, unknown> | undefined,
+  timestampValue: unknown
+): DocumentMetadataPayloadPair {
+  const safeFilename = (documentItem.filename || 'Document.pdf').slice(0, 200);
+  const safeTotalPages = clamp(Math.round(documentItem.totalPages || 1), 1, 5000);
+  const safeCurrentPage = clamp(
+    Math.round(documentItem.currentPage || 1),
+    1,
+    safeTotalPages
+  );
+  const safeStoragePath = (documentItem.storagePath ?? '').slice(0, 500);
+  const safeDriveFileId = sanitizeDriveId(documentItem.driveFileId);
+  const safeDriveFolderId = sanitizeDriveId(documentItem.driveFolderId);
+  const safeFileSize =
+    typeof documentItem.fileSize === 'number' && documentItem.fileSize > 0
+      ? clamp(Math.round(documentItem.fileSize), 0, 104857600)
+      : 0;
+  const safeMimeType = documentItem.mimeType === 'application/pdf' ? 'application/pdf' : '';
+  const safeUploadedAt = sanitizeIsoString(documentItem.uploadedAt);
+  const safeLastModifiedAt =
+    sanitizeIsoString(documentItem.lastModifiedAt) ||
+    sanitizeIsoString(documentItem.editedUpdatedAt) ||
+    safeUploadedAt;
+  const rawSafeEditedDriveId = sanitizeDriveId(documentItem.editedDriveFileId);
+  const safeEditedFilename = (documentItem.editedFilename ?? '').slice(0, 220);
+  const safeEditedVersionCount =
+    typeof documentItem.editedVersionCount === 'number' && documentItem.editedVersionCount > 0
+      ? clamp(Math.round(documentItem.editedVersionCount), 0, 1000)
+      : 0;
+  const safeEditedUpdatedAt = sanitizeIsoString(documentItem.editedUpdatedAt);
+
+  if (!existingDoc) {
+    const cleanEditedDriveId =
+      rawSafeEditedDriveId && rawSafeEditedDriveId !== safeDriveFileId ? rawSafeEditedDriveId : '';
+    const mergedEditedIds = sanitizeDriveIdList(
+      [...(documentItem.editedDriveFileIds ?? []), ...(cleanEditedDriveId ? [cleanEditedDriveId] : [])],
+      safeDriveFileId || undefined
+    );
+    const requestedStatus = sanitizeUploadStatus(documentItem.uploadStatus);
+    const resolvedUploadStatus: DocumentUploadStatus = safeDriveFileId
+      ? 'cloud_saved'
+      : requestedStatus === 'sync_failed'
+      ? 'sync_failed'
+      : 'local_only';
+
+    const createPayload: Record<string, unknown> = {
+      ownerId: userId,
+      projectId,
+      filename: safeFilename,
+      icon: documentItem.icon,
+      storagePath: safeStoragePath,
+      totalPages: safeTotalPages,
+      currentPage: safeCurrentPage,
+      uploadStatus: resolvedUploadStatus,
+      createdAt: timestampValue,
+      updatedAt: timestampValue,
+    };
+    if (safeDriveFileId) createPayload.driveFileId = safeDriveFileId;
+    if (safeDriveFolderId) createPayload.driveFolderId = safeDriveFolderId;
+    if (safeFileSize > 0) createPayload.fileSize = safeFileSize;
+    if (safeMimeType) createPayload.mimeType = safeMimeType;
+    if (safeUploadedAt) createPayload.uploadedAt = safeUploadedAt;
+    if (safeLastModifiedAt) createPayload.lastModifiedAt = safeLastModifiedAt;
+    if (cleanEditedDriveId) createPayload.editedDriveFileId = cleanEditedDriveId;
+    if (mergedEditedIds.length > 0) createPayload.editedDriveFileIds = mergedEditedIds;
+    if (safeEditedFilename) createPayload.editedFilename = safeEditedFilename;
+    if (safeEditedVersionCount > 0) createPayload.editedVersionCount = safeEditedVersionCount;
+    if (safeEditedUpdatedAt) createPayload.editedUpdatedAt = safeEditedUpdatedAt;
+
+    return {
+      createPayload,
+      updatePayload: {},
+      metaChanged: true,
+      pageChanged: false,
+      safeCurrentPage,
+    };
+  }
+
+  // Never overwrite an already-persisted original Drive file ID
+  const existingDriveId = sanitizeDriveId(existingDoc.driveFileId);
+  const resolvedDriveFileId = existingDriveId || safeDriveFileId;
+  const resolvedDriveFolderId =
+    safeDriveFolderId || sanitizeDriveId(existingDoc.driveFolderId);
+  const resolvedFileSize =
+    safeFileSize > 0 ? safeFileSize : Number(existingDoc.fileSize ?? 0);
+  const resolvedMimeType =
+    safeMimeType || (existingDoc.mimeType === 'application/pdf' ? 'application/pdf' : '');
+  const resolvedUploadedAt = safeUploadedAt || sanitizeIsoString(existingDoc.uploadedAt);
+  const resolvedLastModifiedAt =
+    safeLastModifiedAt || sanitizeIsoString(existingDoc.lastModifiedAt) || resolvedUploadedAt;
+
+  const existingEditedId = sanitizeDriveId(existingDoc.editedDriveFileId);
+  const candidateEditedId =
+    rawSafeEditedDriveId && rawSafeEditedDriveId !== resolvedDriveFileId
+      ? rawSafeEditedDriveId
+      : existingEditedId && existingEditedId !== resolvedDriveFileId
+      ? existingEditedId
+      : '';
+  const existingEditedIds = sanitizeDriveIdList(
+    existingDoc.editedDriveFileIds,
+    resolvedDriveFileId || undefined
+  );
+  const resolvedEditedIds = sanitizeDriveIdList(
+    [
+      ...existingEditedIds,
+      ...(documentItem.editedDriveFileIds ?? []),
+      ...(candidateEditedId ? [candidateEditedId] : []),
+    ],
+    resolvedDriveFileId || undefined
+  );
+  const resolvedEditedFilename =
+    safeEditedFilename || String(existingDoc.editedFilename ?? '').slice(0, 220);
+  const resolvedEditedVersionCount = Math.max(
+    safeEditedVersionCount,
+    Number(existingDoc.editedVersionCount ?? 0),
+    resolvedEditedIds.length
+  );
+  const resolvedEditedUpdatedAt =
+    safeEditedUpdatedAt || sanitizeIsoString(existingDoc.editedUpdatedAt);
+
+  const existingUploadStatus = sanitizeUploadStatus(existingDoc.uploadStatus);
+  const requestedStatus = sanitizeUploadStatus(documentItem.uploadStatus);
+  const resolvedUploadStatus: DocumentUploadStatus = resolvedDriveFileId
+    ? 'cloud_saved'
+    : requestedStatus === 'sync_failed'
+    ? 'sync_failed'
+    : requestedStatus === 'local_only'
+    ? 'local_only'
+    : existingUploadStatus ?? 'local_only';
+
+  const metaChanged =
+    existingDoc.filename !== safeFilename ||
+    existingDoc.icon !== documentItem.icon ||
+    existingDoc.totalPages !== safeTotalPages ||
+    (Boolean(safeStoragePath) && existingDoc.storagePath !== safeStoragePath) ||
+    (Boolean(resolvedDriveFileId) && existingDriveId !== resolvedDriveFileId) ||
+    (Boolean(resolvedDriveFolderId) &&
+      sanitizeDriveId(existingDoc.driveFolderId) !== resolvedDriveFolderId) ||
+    (resolvedFileSize > 0 && Number(existingDoc.fileSize ?? 0) !== resolvedFileSize) ||
+    (Boolean(resolvedMimeType) && (existingDoc.mimeType ?? '') !== resolvedMimeType) ||
+    (Boolean(resolvedUploadedAt) &&
+      sanitizeIsoString(existingDoc.uploadedAt) !== resolvedUploadedAt) ||
+    (Boolean(resolvedLastModifiedAt) &&
+      sanitizeIsoString(existingDoc.lastModifiedAt) !== resolvedLastModifiedAt) ||
+    existingUploadStatus !== resolvedUploadStatus ||
+    (Boolean(candidateEditedId) && existingEditedId !== candidateEditedId) ||
+    (resolvedEditedIds.length > 0 && !arraysEqual(existingEditedIds, resolvedEditedIds)) ||
+    (Boolean(resolvedEditedFilename) &&
+      String(existingDoc.editedFilename ?? '') !== resolvedEditedFilename) ||
+    (resolvedEditedVersionCount > 0 &&
+      Number(existingDoc.editedVersionCount ?? 0) !== resolvedEditedVersionCount) ||
+    (Boolean(resolvedEditedUpdatedAt) &&
+      sanitizeIsoString(existingDoc.editedUpdatedAt) !== resolvedEditedUpdatedAt);
+
+  const pageChanged = existingDoc.currentPage !== safeCurrentPage;
+
+  const updatePayload: Record<string, unknown> = {
+    filename: safeFilename,
+    icon: documentItem.icon,
+    storagePath: safeStoragePath || String(existingDoc.storagePath ?? ''),
+    totalPages: safeTotalPages,
+    uploadStatus: resolvedUploadStatus,
+    updatedAt: timestampValue,
+  };
+  if (resolvedDriveFileId) updatePayload.driveFileId = resolvedDriveFileId;
+  if (resolvedDriveFolderId) updatePayload.driveFolderId = resolvedDriveFolderId;
+  if (resolvedFileSize > 0) updatePayload.fileSize = resolvedFileSize;
+  if (resolvedMimeType) updatePayload.mimeType = resolvedMimeType;
+  if (resolvedUploadedAt) updatePayload.uploadedAt = resolvedUploadedAt;
+  if (resolvedLastModifiedAt) updatePayload.lastModifiedAt = resolvedLastModifiedAt;
+  if (candidateEditedId) updatePayload.editedDriveFileId = candidateEditedId;
+  if (resolvedEditedIds.length > 0) updatePayload.editedDriveFileIds = resolvedEditedIds;
+  if (resolvedEditedFilename) updatePayload.editedFilename = resolvedEditedFilename;
+  if (resolvedEditedVersionCount > 0) {
+    updatePayload.editedVersionCount = resolvedEditedVersionCount;
+  }
+  if (resolvedEditedUpdatedAt) updatePayload.editedUpdatedAt = resolvedEditedUpdatedAt;
+
+  return {
+    createPayload: {},
+    updatePayload,
+    metaChanged,
+    pageChanged,
+    safeCurrentPage,
+  };
+}
+
 function buildFallbackDocumentFromMetadata(
   docId: string,
   data: Record<string, unknown>
@@ -74,7 +304,15 @@ function buildFallbackDocumentFromMetadata(
       : undefined;
   const mimeType = data.mimeType === 'application/pdf' ? 'application/pdf' : undefined;
   const uploadedAt = sanitizeIsoString(data.uploadedAt) || undefined;
+  const lastModifiedAt = sanitizeIsoString(data.lastModifiedAt) || undefined;
+  const rawUploadStatus = sanitizeUploadStatus(data.uploadStatus);
+  const uploadStatus: DocumentUploadStatus = driveFileId
+    ? 'cloud_saved'
+    : rawUploadStatus === 'sync_failed'
+    ? 'sync_failed'
+    : 'local_only';
   const editedDriveFileId = sanitizeDriveId(data.editedDriveFileId) || undefined;
+  const editedDriveFileIds = sanitizeDriveIdList(data.editedDriveFileIds, driveFileId);
   const editedFilename =
     typeof data.editedFilename === 'string' && data.editedFilename
       ? data.editedFilename.slice(0, 220)
@@ -82,6 +320,8 @@ function buildFallbackDocumentFromMetadata(
   const editedVersionCount =
     typeof data.editedVersionCount === 'number' && data.editedVersionCount > 0
       ? clamp(Math.round(data.editedVersionCount), 0, 1000)
+      : editedDriveFileIds.length > 0
+      ? editedDriveFileIds.length
       : undefined;
   const editedUpdatedAt = sanitizeIsoString(data.editedUpdatedAt) || undefined;
   const isLocalPdf = isLocalIndexedDbPath(storagePath);
@@ -96,12 +336,19 @@ function buildFallbackDocumentFromMetadata(
     driveFolderId,
     fileSize,
     mimeType,
+    uploadStatus,
     uploadedAt,
+    lastModifiedAt,
     editedDriveFileId,
+    editedDriveFileIds: editedDriveFileIds.length > 0 ? editedDriveFileIds : undefined,
     editedFilename,
     editedVersionCount,
     editedUpdatedAt,
-    cloudSyncStatus: driveFileId ? 'cloud_saved' : 'local_only',
+    cloudSyncStatus: driveFileId
+      ? 'cloud_saved'
+      : uploadStatus === 'sync_failed'
+      ? 'error'
+      : 'local_only',
     totalPages,
     currentPage,
     strokes: [],
@@ -113,7 +360,7 @@ function buildFallbackDocumentFromMetadata(
         citationLine: driveFileId
           ? 'Saved in your Google Drive · Metadata synced via Firestore'
           : isLocalPdf
-          ? 'Metadata synced in Firestore · PDF stored locally on upload device'
+          ? 'Local Only on upload device · Not synced across devices'
           : 'Synced document metadata',
         paragraphs: [
           {
@@ -122,7 +369,7 @@ function buildFallbackDocumentFromMetadata(
             text: driveFileId
               ? 'This PDF is stored in your Google Drive ("Lawyer Text" folder). Connect Google Drive to download, open it in the PDF reader, and cache it locally on this device.'
               : isLocalPdf
-              ? 'This document metadata is synced with your account. Its PDF binary is stored locally in the browser where it was uploaded. Connect Google Drive to sync PDFs across devices.'
+              ? 'This document is Local Only on the browser where it was originally uploaded and is not available in Google Drive. Upload it to Google Drive from that device or re-upload here to access it across devices.'
               : 'Synced document metadata loaded from your private workspace.',
             annotations: [],
           },
@@ -221,7 +468,16 @@ export class FirebaseWorkspaceRepository implements WorkspaceRepository {
         const remoteDriveId = sanitizeDriveId(data.driveFileId);
         if (remoteDriveId) {
           target.driveFileId = remoteDriveId;
+          target.uploadStatus = 'cloud_saved';
           target.cloudSyncStatus = 'cloud_saved';
+        } else {
+          const remoteUploadStatus = sanitizeUploadStatus(data.uploadStatus);
+          if (remoteUploadStatus && !target.driveFileId) {
+            target.uploadStatus = remoteUploadStatus;
+            if (remoteUploadStatus === 'sync_failed') {
+              target.cloudSyncStatus = 'error';
+            }
+          }
         }
         const remoteFolderId = sanitizeDriveId(data.driveFolderId);
         if (remoteFolderId) {
@@ -237,9 +493,20 @@ export class FirebaseWorkspaceRepository implements WorkspaceRepository {
         if (remoteUploadedAt) {
           target.uploadedAt = remoteUploadedAt;
         }
+        const remoteLastModifiedAt = sanitizeIsoString(data.lastModifiedAt);
+        if (remoteLastModifiedAt) {
+          target.lastModifiedAt = remoteLastModifiedAt;
+        }
         const remoteEditedId = sanitizeDriveId(data.editedDriveFileId);
-        if (remoteEditedId) {
+        if (remoteEditedId && remoteEditedId !== target.driveFileId) {
           target.editedDriveFileId = remoteEditedId;
+        }
+        const remoteEditedIds = sanitizeDriveIdList(
+          [...(target.editedDriveFileIds ?? []), ...(Array.isArray(data.editedDriveFileIds) ? data.editedDriveFileIds : []), ...(remoteEditedId ? [remoteEditedId] : [])],
+          target.driveFileId
+        );
+        if (remoteEditedIds.length > 0) {
+          target.editedDriveFileIds = remoteEditedIds;
         }
         if (typeof data.editedFilename === 'string' && data.editedFilename) {
           target.editedFilename = data.editedFilename.slice(0, 220);
@@ -474,135 +741,34 @@ export class FirebaseWorkspaceRepository implements WorkspaceRepository {
         const docId = sanitizeId(documentItem.id, 'doc-item');
         const docRef = doc(db, 'projects', projectId, 'documents', docId);
         const existingDoc = existingDocsMap.get(docId);
-        const safeFilename = (documentItem.filename || 'Document.pdf').slice(0, 200);
-        const safeTotalPages = clamp(Math.round(documentItem.totalPages || 1), 1, 5000);
-        const safeCurrentPage = clamp(
-          Math.round(documentItem.currentPage || 1),
-          1,
-          safeTotalPages
+        const mapped = buildFirestoreDocumentMetadataPayload(
+          user.uid,
+          projectId,
+          documentItem,
+          existingDoc,
+          serverTimestamp()
         );
-        const safeStoragePath = (documentItem.storagePath ?? '').slice(0, 500);
-        const safeDriveFileId = sanitizeDriveId(documentItem.driveFileId);
-        const safeDriveFolderId = sanitizeDriveId(documentItem.driveFolderId);
-        const safeFileSize =
-          typeof documentItem.fileSize === 'number' && documentItem.fileSize > 0
-            ? clamp(Math.round(documentItem.fileSize), 0, 104857600)
-            : 0;
-        const safeMimeType = documentItem.mimeType === 'application/pdf' ? 'application/pdf' : '';
-        const safeUploadedAt = sanitizeIsoString(documentItem.uploadedAt);
-        const safeEditedDriveFileId = sanitizeDriveId(documentItem.editedDriveFileId);
-        const safeEditedFilename = (documentItem.editedFilename ?? '').slice(0, 220);
-        const safeEditedVersionCount =
-          typeof documentItem.editedVersionCount === 'number' && documentItem.editedVersionCount > 0
-            ? clamp(Math.round(documentItem.editedVersionCount), 0, 1000)
-            : 0;
-        const safeEditedUpdatedAt = sanitizeIsoString(documentItem.editedUpdatedAt);
 
         if (!existingDoc) {
-          const createPayload: Record<string, unknown> = {
-            ownerId: user.uid,
-            projectId,
-            filename: safeFilename,
-            icon: documentItem.icon,
-            storagePath: safeStoragePath,
-            totalPages: safeTotalPages,
-            currentPage: safeCurrentPage,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          };
-          if (safeDriveFileId) createPayload.driveFileId = safeDriveFileId;
-          if (safeDriveFolderId) createPayload.driveFolderId = safeDriveFolderId;
-          if (safeFileSize > 0) createPayload.fileSize = safeFileSize;
-          if (safeMimeType) createPayload.mimeType = safeMimeType;
-          if (safeUploadedAt) createPayload.uploadedAt = safeUploadedAt;
-          if (safeEditedDriveFileId) createPayload.editedDriveFileId = safeEditedDriveFileId;
-          if (safeEditedFilename) createPayload.editedFilename = safeEditedFilename;
-          if (safeEditedVersionCount > 0) createPayload.editedVersionCount = safeEditedVersionCount;
-          if (safeEditedUpdatedAt) createPayload.editedUpdatedAt = safeEditedUpdatedAt;
-
-          primaryBatch.set(docRef, createPayload);
+          primaryBatch.set(docRef, mapped.createPayload);
           primaryWrites++;
-        } else {
-          // Never overwrite an already-persisted original Drive file ID
-          const existingDriveId = sanitizeDriveId(existingDoc.driveFileId);
-          const resolvedDriveFileId = existingDriveId || safeDriveFileId;
-          const resolvedDriveFolderId =
-            safeDriveFolderId || sanitizeDriveId(existingDoc.driveFolderId);
-          const resolvedFileSize =
-            safeFileSize > 0 ? safeFileSize : Number(existingDoc.fileSize ?? 0);
-          const resolvedMimeType =
-            safeMimeType || (existingDoc.mimeType === 'application/pdf' ? 'application/pdf' : '');
-          const resolvedUploadedAt = safeUploadedAt || sanitizeIsoString(existingDoc.uploadedAt);
-          const resolvedEditedDriveId =
-            safeEditedDriveFileId || sanitizeDriveId(existingDoc.editedDriveFileId);
-          const resolvedEditedFilename =
-            safeEditedFilename || String(existingDoc.editedFilename ?? '').slice(0, 220);
-          const resolvedEditedVersionCount = Math.max(
-            safeEditedVersionCount,
-            Number(existingDoc.editedVersionCount ?? 0)
-          );
-          const resolvedEditedUpdatedAt =
-            safeEditedUpdatedAt || sanitizeIsoString(existingDoc.editedUpdatedAt);
-
-          const metaChanged =
-            existingDoc.filename !== safeFilename ||
-            existingDoc.icon !== documentItem.icon ||
-            existingDoc.totalPages !== safeTotalPages ||
-            (Boolean(safeStoragePath) && existingDoc.storagePath !== safeStoragePath) ||
-            (Boolean(resolvedDriveFileId) && existingDriveId !== resolvedDriveFileId) ||
-            (Boolean(resolvedDriveFolderId) &&
-              sanitizeDriveId(existingDoc.driveFolderId) !== resolvedDriveFolderId) ||
-            (resolvedFileSize > 0 && Number(existingDoc.fileSize ?? 0) !== resolvedFileSize) ||
-            (Boolean(resolvedMimeType) && (existingDoc.mimeType ?? '') !== resolvedMimeType) ||
-            (Boolean(resolvedUploadedAt) &&
-              sanitizeIsoString(existingDoc.uploadedAt) !== resolvedUploadedAt) ||
-            (Boolean(resolvedEditedDriveId) &&
-              sanitizeDriveId(existingDoc.editedDriveFileId) !== resolvedEditedDriveId) ||
-            (Boolean(resolvedEditedFilename) &&
-              String(existingDoc.editedFilename ?? '') !== resolvedEditedFilename) ||
-            (resolvedEditedVersionCount > 0 &&
-              Number(existingDoc.editedVersionCount ?? 0) !== resolvedEditedVersionCount) ||
-            (Boolean(resolvedEditedUpdatedAt) &&
-              sanitizeIsoString(existingDoc.editedUpdatedAt) !== resolvedEditedUpdatedAt);
-          const pageChanged = existingDoc.currentPage !== safeCurrentPage;
-
-          if (metaChanged) {
-            const updatePayload: Record<string, unknown> = {
-              filename: safeFilename,
-              icon: documentItem.icon,
-              storagePath: safeStoragePath || String(existingDoc.storagePath ?? ''),
-              totalPages: safeTotalPages,
-              updatedAt: serverTimestamp(),
-            };
-            if (resolvedDriveFileId) updatePayload.driveFileId = resolvedDriveFileId;
-            if (resolvedDriveFolderId) updatePayload.driveFolderId = resolvedDriveFolderId;
-            if (resolvedFileSize > 0) updatePayload.fileSize = resolvedFileSize;
-            if (resolvedMimeType) updatePayload.mimeType = resolvedMimeType;
-            if (resolvedUploadedAt) updatePayload.uploadedAt = resolvedUploadedAt;
-            if (resolvedEditedDriveId) updatePayload.editedDriveFileId = resolvedEditedDriveId;
-            if (resolvedEditedFilename) updatePayload.editedFilename = resolvedEditedFilename;
-            if (resolvedEditedVersionCount > 0) {
-              updatePayload.editedVersionCount = resolvedEditedVersionCount;
-            }
-            if (resolvedEditedUpdatedAt) updatePayload.editedUpdatedAt = resolvedEditedUpdatedAt;
-
-            primaryBatch.update(docRef, updatePayload);
-            primaryWrites++;
-            if (pageChanged) {
-              secondaryUpdates.push(() =>
-                updateDoc(docRef, {
-                  currentPage: safeCurrentPage,
-                  updatedAt: serverTimestamp(),
-                })
-              );
-            }
-          } else if (pageChanged) {
-            primaryBatch.update(docRef, {
-              currentPage: safeCurrentPage,
-              updatedAt: serverTimestamp(),
-            });
-            primaryWrites++;
+        } else if (mapped.metaChanged) {
+          primaryBatch.update(docRef, mapped.updatePayload);
+          primaryWrites++;
+          if (mapped.pageChanged) {
+            secondaryUpdates.push(() =>
+              updateDoc(docRef, {
+                currentPage: mapped.safeCurrentPage,
+                updatedAt: serverTimestamp(),
+              })
+            );
           }
+        } else if (mapped.pageChanged) {
+          primaryBatch.update(docRef, {
+            currentPage: mapped.safeCurrentPage,
+            updatedAt: serverTimestamp(),
+          });
+          primaryWrites++;
         }
       }
 

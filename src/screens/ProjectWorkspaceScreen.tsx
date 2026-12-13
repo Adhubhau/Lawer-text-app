@@ -113,6 +113,7 @@ export const ProjectWorkspaceScreen: React.FC = () => {
         canRedo={store.canRedo}
         onUndo={store.undo}
         onRedo={store.redo}
+        onOpenDriveFiles={() => setActiveDialog('drive_files')}
         onOpenShare={() => setActiveDialog('share')}
         onOpenExport={() => setActiveDialog('export')}
         onOpenSettings={() => setActiveDialog('settings')}
@@ -142,6 +143,7 @@ export const ProjectWorkspaceScreen: React.FC = () => {
           className={pdfVisibilityClass}
           onSelectDoc={store.selectDocument}
           onOpenAddDoc={() => setActiveDialog('add_doc')}
+          onOpenDriveFiles={() => setActiveDialog('drive_files')}
           onRequestRemoveDoc={handleRequestRemoveDoc}
           onRenameDoc={store.renameDocument}
           onAttachLocalPdf={store.attachLocalPdfToDocument}
@@ -179,6 +181,7 @@ export const ProjectWorkspaceScreen: React.FC = () => {
       <WorkspaceDialogs
         activeDialog={activeDialog}
         onClose={handleCloseDialog}
+        onOpenDriveFiles={() => setActiveDialog('drive_files')}
         matter={store.matter}
         settings={store.settings}
         firebaseStatus={firebaseStatus}

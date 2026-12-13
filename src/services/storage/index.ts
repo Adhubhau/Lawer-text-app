@@ -17,6 +17,7 @@ export {
   LOCAL_IDB_PREFIX,
   MAX_LOCAL_PDF_BYTES,
   sanitizePdfFilename,
+  validateStoredPdfBlob,
 } from './pdfStorageProvider';
 
 export { pdfEditStorage } from './pdfEditStorage';

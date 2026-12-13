@@ -107,8 +107,8 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'ownerId', 'projectId', 'filename', 'icon', 'storagePath',
           'totalPages', 'currentPage', 'createdAt', 'updatedAt',
-          'driveFileId', 'driveFolderId', 'fileSize', 'mimeType', 'uploadedAt',
-          'editedDriveFileId', 'editedFilename', 'editedVersionCount', 'editedUpdatedAt'
+          'driveFileId', 'driveFolderId', 'fileSize', 'mimeType', 'uploadStatus', 'uploadedAt', 'lastModifiedAt',
+          'editedDriveFileId', 'editedDriveFileIds', 'editedFilename', 'editedVersionCount', 'editedUpdatedAt'
         ])
         && isValidId(data.ownerId)
         && data.ownerId == request.auth.uid
@@ -123,9 +123,13 @@ service cloud.firestore {
         && (!('driveFolderId' in data) || isOptionalDriveId(data.driveFolderId))
         && (!('fileSize' in data) || (data.fileSize is int && data.fileSize >= 0 && data.fileSize <= 104857600))
         && (!('mimeType' in data) || (data.mimeType is string && data.mimeType in ['', 'application/pdf']))
+        && (!('uploadStatus' in data) || (data.uploadStatus is string && data.uploadStatus in ['local_only', 'cloud_saved', 'sync_failed']))
+        && (!('uploadStatus' in data) || data.uploadStatus != 'cloud_saved' || ('driveFileId' in data && data.driveFileId is string && data.driveFileId.size() >= 1))
         && (!('uploadedAt' in data) || isOptionalIsoDate(data.uploadedAt))
+        && (!('lastModifiedAt' in data) || isOptionalIsoDate(data.lastModifiedAt))
         && (!('editedDriveFileId' in data) || isOptionalDriveId(data.editedDriveFileId))
         && (!('editedDriveFileId' in data) || data.editedDriveFileId == '' || !('driveFileId' in data) || data.editedDriveFileId != data.driveFileId)
+        && (!('editedDriveFileIds' in data) || (data.editedDriveFileIds is list && data.editedDriveFileIds.size() <= 25 && (data.editedDriveFileIds.size() == 0 || isOptionalDriveId(data.editedDriveFileIds[0]))))
         && (!('editedFilename' in data) || (data.editedFilename is string && data.editedFilename.size() <= 220))
         && (!('editedVersionCount' in data) || (data.editedVersionCount is int && data.editedVersionCount >= 0 && data.editedVersionCount <= 1000))
         && (!('editedUpdatedAt' in data) || isOptionalIsoDate(data.editedUpdatedAt))
@@ -324,8 +328,8 @@ service cloud.firestore {
             (
               incoming().diff(existing()).affectedKeys().hasOnly([
                 'filename', 'icon', 'storagePath', 'totalPages',
-                'driveFileId', 'driveFolderId', 'fileSize', 'mimeType', 'uploadedAt',
-                'editedDriveFileId', 'editedFilename', 'editedVersionCount', 'editedUpdatedAt',
+                'driveFileId', 'driveFolderId', 'fileSize', 'mimeType', 'uploadStatus', 'uploadedAt', 'lastModifiedAt',
+                'editedDriveFileId', 'editedDriveFileIds', 'editedFilename', 'editedVersionCount', 'editedUpdatedAt',
                 'updatedAt'
               ])
               // Never silently overwrite or delete an already-attached original Google Drive file ID

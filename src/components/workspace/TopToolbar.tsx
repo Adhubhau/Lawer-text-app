@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useGoogleDrive } from '../../context/GoogleDriveContext';
 import { UseFirebaseStatusState } from '../../hooks/useFirebaseStatus';
 import { Button } from '../ui/Button';
@@ -13,6 +13,7 @@ interface TopToolbarProps {
   canRedo: boolean;
   onUndo: () => void;
   onRedo: () => void;
+  onOpenDriveFiles: () => void;
   onOpenShare: () => void;
   onOpenExport: () => void;
   onOpenSettings: () => void;
@@ -27,16 +28,42 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
   canRedo,
   onUndo,
   onRedo,
+  onOpenDriveFiles,
   onOpenShare,
   onOpenExport,
   onOpenSettings,
 }) => {
   const googleDrive = useGoogleDrive();
+  const headerRef = useRef<HTMLElement | null>(null);
   const [isEditingTitle, setIsEditingTitle] = useState(false);
   const [draftTitle, setDraftTitle] = useState(matterTitle);
   const [showConnPopover, setShowConnPopover] = useState(false);
   const [showDrivePopover, setShowDrivePopover] = useState(false);
   const [showAccountMenu, setShowAccountMenu] = useState(false);
+
+  useEffect(() => {
+    if (!showConnPopover && !showDrivePopover && !showAccountMenu) return;
+    const handlePointerDown = (event: PointerEvent) => {
+      if (headerRef.current && !headerRef.current.contains(event.target as Node)) {
+        setShowConnPopover(false);
+        setShowDrivePopover(false);
+        setShowAccountMenu(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setShowConnPopover(false);
+        setShowDrivePopover(false);
+        setShowAccountMenu(false);
+      }
+    };
+    document.addEventListener('pointerdown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [showConnPopover, showDrivePopover, showAccountMenu]);
 
   const userInitials = (() => {
     const source =
@@ -114,7 +141,10 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
       : 'Connect Drive';
 
   return (
-    <header className="bg-surface-container-lowest border-b border-outline-variant px-gutter-sm sm:px-gutter-md py-gutter-sm flex items-center justify-between gap-gutter-sm sm:gap-gutter-md z-20 shrink-0">
+    <header
+      ref={headerRef}
+      className="bg-surface-container-lowest border-b border-outline-variant px-gutter-sm sm:px-gutter-md py-gutter-sm flex items-center justify-between gap-gutter-sm sm:gap-gutter-md z-20 shrink-0"
+    >
       {/* Left: Brand + Matter Name + Save Status */}
       <div className="flex items-center gap-gutter-sm sm:gap-gutter-md min-w-0 flex-1">
         <a
@@ -187,7 +217,11 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
           <div className="relative shrink-0">
             <button
               type="button"
-              onClick={() => setShowConnPopover((prev) => !prev)}
+              onClick={() => {
+                setShowDrivePopover(false);
+                setShowAccountMenu(false);
+                setShowConnPopover((prev) => !prev);
+              }}
               aria-expanded={showConnPopover}
               aria-label={`Firebase status: ${firebaseStatus.label}`}
               title={firebaseStatus.result?.message ?? firebaseStatus.label}
@@ -206,7 +240,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
             </button>
 
             {showConnPopover && (
-              <div className="absolute left-0 top-full mt-2 w-80 max-w-[calc(100vw-2rem)] bg-surface-container-lowest border border-outline-variant rounded-lg shadow-xl p-4 z-40 flex flex-col gap-3">
+              <div className="absolute right-0 sm:left-0 sm:right-auto top-full mt-2 w-80 max-w-[calc(100vw-2rem)] bg-surface-container-lowest border border-outline-variant rounded-lg shadow-xl p-4 z-40 flex flex-col gap-3">
                 <div className="flex items-center justify-between gap-2 border-b border-surface-container pb-2">
                   <span className="font-title text-title-sm text-primary">
                     Firebase Backend
@@ -275,7 +309,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
           </div>
 
           {/* Google Drive Cloud PDF Sync Status & Connect/Disconnect Popover */}
-          <div className="relative shrink-0">
+          <div className="relative shrink-0 flex items-center gap-1">
             <button
               type="button"
               onClick={() => {
@@ -287,7 +321,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
               aria-label={`Google Drive status: ${driveLabel}`}
               title={
                 googleDrive.isConnected
-                  ? `Connected to Google Drive (${googleDrive.folderName} folder)`
+                  ? `Google Drive Connected (${googleDrive.folderName} folder)`
                   : 'Connect Google Drive to sync PDFs across devices'
               }
               className={`inline-flex items-center gap-gutter-xs px-gutter-sm py-gutter-xs rounded-full cursor-pointer transition-opacity hover:opacity-90 ${driveToneClass}`}
@@ -305,8 +339,28 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
               </span>
             </button>
 
+            {googleDrive.isConnected && (
+              <button
+                type="button"
+                onClick={() => {
+                  setShowDrivePopover(false);
+                  onOpenDriveFiles();
+                }}
+                title="Browse, open, upload, or manage your Google Drive PDFs"
+                className="inline-flex items-center gap-1 px-2 py-gutter-xs rounded-full border border-outline-variant bg-surface-container-low text-primary hover:border-primary font-label text-label-sm cursor-pointer whitespace-nowrap"
+              >
+                <span className="material-symbols-outlined text-[14px]" aria-hidden="true">
+                  folder_open
+                </span>
+                <span className="hidden lg:inline">
+                  Drive Files
+                  {googleDrive.driveFiles.length > 0 ? ` (${googleDrive.driveFiles.length})` : ''}
+                </span>
+              </button>
+            )}
+
             {showDrivePopover && (
-              <div className="absolute left-0 top-full mt-2 w-80 max-w-[calc(100vw-2rem)] bg-surface-container-lowest border border-outline-variant rounded-lg shadow-xl p-4 z-40 flex flex-col gap-3">
+              <div className="absolute right-0 sm:left-0 sm:right-auto top-full mt-2 w-80 max-w-[calc(100vw-2rem)] bg-surface-container-lowest border border-outline-variant rounded-lg shadow-xl p-4 z-40 flex flex-col gap-3">
                 <div className="flex items-center justify-between gap-2 border-b border-surface-container pb-2">
                   <span className="font-title text-title-sm text-primary">
                     Google Drive PDF Sync
@@ -334,6 +388,16 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
                     <span className="text-on-surface-variant">Scope</span>
                     <span className="text-on-surface">drive.file (app files only)</span>
                   </div>
+                  {googleDrive.isConnected && (
+                    <div className="flex items-center justify-between">
+                      <span className="text-on-surface-variant">App PDFs in Drive</span>
+                      <span className="text-on-surface tabular-nums">
+                        {googleDrive.driveFilesLoading
+                          ? 'Loading...'
+                          : googleDrive.driveFiles.length}
+                      </span>
+                    </div>
+                  )}
                 </div>
 
                 {!googleDrive.isConfigured && (
@@ -357,7 +421,21 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
                   never stored in Firestore or localStorage.
                 </p>
 
-                <div className="flex items-center justify-end gap-2 pt-1">
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowDrivePopover(false);
+                      onOpenDriveFiles();
+                    }}
+                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded bg-accent-blue-soft text-accent-blue hover:bg-accent-blue hover:text-on-primary font-label text-label-sm cursor-pointer transition-colors"
+                  >
+                    <span className="material-symbols-outlined text-[15px]" aria-hidden="true">
+                      folder_open
+                    </span>
+                    <span>Browse Drive Files</span>
+                  </button>
+
                   {googleDrive.isConnected ? (
                     <button
                       type="button"
@@ -366,7 +444,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
                       }}
                       className="px-3 py-1.5 rounded border border-outline-variant bg-surface-container-low text-on-surface hover:text-error hover:border-error/40 font-label text-label-sm cursor-pointer"
                     >
-                      Disconnect Drive
+                      Disconnect
                     </button>
                   ) : (
                     <button
@@ -380,8 +458,8 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
                       {googleDrive.status === 'connecting'
                         ? 'Connecting...'
                         : googleDrive.status === 'expired' || googleDrive.status === 'revoked'
-                        ? 'Reconnect Google Drive'
-                        : 'Connect Google Drive'}
+                        ? 'Reconnect Drive'
+                        : 'Connect Drive'}
                     </button>
                   )}
                 </div>
@@ -445,6 +523,7 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
               type="button"
               onClick={() => {
                 setShowConnPopover(false);
+                setShowDrivePopover(false);
                 setShowAccountMenu((prev) => !prev);
               }}
               aria-expanded={showAccountMenu}

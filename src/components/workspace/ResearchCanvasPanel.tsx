@@ -122,13 +122,17 @@ export const ResearchCanvasPanel: React.FC<ResearchCanvasPanelProps> = ({
   const [canvasMode, setCanvasMode] = useState<'select' | 'connect' | 'pan'>('select');
   const [connectSourceId, setConnectSourceId] = useState<string | null>(null);
   const [editingCardId, setEditingCardId] = useState<string | null>(null);
+  const [selectedCardId, setSelectedCardId] = useState<string | null>(null);
   const [hoveredLinkId, setHoveredLinkId] = useState<string | null>(null);
+  const [selectedLinkId, setSelectedLinkId] = useState<string | null>(null);
   const [showAddMenu, setShowAddMenu] = useState(false);
 
   const [cardRects, setCardRects] = useState<Record<string, CardRect>>({});
   const cardRectsRef = useRef<Record<string, CardRect>>({});
   const cardRefs = useRef<Record<string, HTMLElement | null>>({});
   const viewportRef = useRef<HTMLDivElement | null>(null);
+  const cardsRef = useRef<CanvasCard[]>(cards);
+  cardsRef.current = cards;
 
   const dragStateRef = useRef<{
     type: 'card' | 'pan';
@@ -141,6 +145,8 @@ export const ResearchCanvasPanel: React.FC<ResearchCanvasPanelProps> = ({
   } | null>(null);
 
   const scale = zoomPercent / 100;
+  const scaleRef = useRef<number>(scale);
+  scaleRef.current = scale;
 
   const measureCards = useCallback(() => {
     const prev = cardRectsRef.current;
@@ -172,14 +178,15 @@ export const ResearchCanvasPanel: React.FC<ResearchCanvasPanelProps> = ({
 
   useEffect(() => {
     if (!focusedCardId || !viewportRef.current) return;
-    const target = cards.find((c) => c.id === focusedCardId);
+    const target = cardsRef.current.find((c) => c.id === focusedCardId);
     if (!target) return;
     const rect = viewportRef.current.getBoundingClientRect();
     if (rect.width === 0 || rect.height === 0) return;
+    const currentScale = scaleRef.current;
     const cardW = target.width || 288;
-    const cardH = cardRects[target.id]?.height || 160;
-    const desiredX = rect.width / 2 - (target.x + cardW / 2) * scale;
-    const desiredY = rect.height / 2 - (target.y + cardH / 2) * scale;
+    const cardH = cardRectsRef.current[target.id]?.height || 160;
+    const desiredX = rect.width / 2 - (target.x + cardW / 2) * currentScale;
+    const desiredY = rect.height / 2 - (target.y + cardH / 2) * currentScale;
     setPan({ x: desiredX, y: desiredY });
   }, [focusedCardId]);
 
@@ -252,6 +259,9 @@ export const ResearchCanvasPanel: React.FC<ResearchCanvasPanelProps> = ({
       }
       return;
     }
+
+    setSelectedCardId(card.id);
+    setSelectedLinkId(null);
 
     dragStateRef.current = {
       type: 'card',
@@ -445,8 +455,13 @@ export const ResearchCanvasPanel: React.FC<ResearchCanvasPanelProps> = ({
         onPointerDown={handleViewportPointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
-        onClick={() => {
+        onPointerCancel={handlePointerUp}
+        onClick={(e) => {
           if (showAddMenu) setShowAddMenu(false);
+          if (e.target === e.currentTarget) {
+            setSelectedCardId(null);
+            setSelectedLinkId(null);
+          }
         }}
         style={{
           backgroundPosition: `${pan.x}px ${pan.y}px`,
@@ -517,7 +532,7 @@ export const ResearchCanvasPanel: React.FC<ResearchCanvasPanelProps> = ({
                 cardRects[toCard.id] ?? { width: toCard.width, height: 140 }
               );
               const strokeColor = link.color === 'blue' ? '#2563EB' : '#74777F';
-              const isHovered = hoveredLinkId === link.id;
+              const isHovered = hoveredLinkId === link.id || selectedLinkId === link.id;
 
               return (
                 <g
@@ -532,7 +547,12 @@ export const ResearchCanvasPanel: React.FC<ResearchCanvasPanelProps> = ({
                     strokeWidth={18}
                     onClick={(e) => {
                       e.stopPropagation();
-                      onToggleLinkStyle(link.id);
+                      setSelectedCardId(null);
+                      if (selectedLinkId === link.id) {
+                        onToggleLinkStyle(link.id);
+                      } else {
+                        setSelectedLinkId(link.id);
+                      }
                     }}
                   />
                   <path
@@ -558,6 +578,7 @@ export const ResearchCanvasPanel: React.FC<ResearchCanvasPanelProps> = ({
                       transform={`translate(${geom.midX}, ${geom.midY})`}
                       onClick={(e) => {
                         e.stopPropagation();
+                        setSelectedLinkId(null);
                         onRemoveLink(link.id);
                       }}
                     >
@@ -611,7 +632,11 @@ export const ResearchCanvasPanel: React.FC<ResearchCanvasPanelProps> = ({
               >
                 {/* Hover / Tap Quick Actions */}
                 {!isEditing && canvasMode === 'select' && (
-                  <div className="absolute -top-3 right-2 hidden group-hover:flex items-center gap-1 bg-surface-container-lowest border border-outline-variant rounded px-1 py-0.5 shadow-sm z-10">
+                  <div
+                    className={`absolute -top-3 right-2 ${
+                      selectedCardId === card.id ? 'flex' : 'hidden group-hover:flex'
+                    } items-center gap-1 bg-surface-container-lowest border border-outline-variant rounded px-1 py-0.5 shadow-sm z-10`}
+                  >
                     <button
                       type="button"
                       onClick={(e) => {
