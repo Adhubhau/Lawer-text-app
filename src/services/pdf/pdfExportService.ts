@@ -1,11 +1,12 @@
-import { PDFDocument, PDFFont, PDFPage, rgb, StandardFonts } from 'pdf-lib';
-import fontkit from '@pdf-lib/fontkit';
+import type { PDFDocument, PDFFont, PDFPage, StandardFonts as StandardFontsEnum } from 'pdf-lib';
 import {
   buildEditedPdfFilename,
   containsDevanagari,
   PdfEditFontFamily,
   PdfTextEditOperation,
 } from '../../types/pdfEditor';
+
+type PdfLibModule = typeof import('pdf-lib');
 
 export type PdfExportProgressCallback = (percent: number, message: string) => void;
 
@@ -47,11 +48,12 @@ function parseHexColor(hex: string): { r: number; g: number; b: number } {
 }
 
 function resolveFontFileName(
+  StandardFonts: PdfLibModule['StandardFonts'],
   fontFamily: PdfEditFontFamily,
   bold: boolean,
   italic: boolean,
   text: string
-): { fileName: string; fallbackStandard: StandardFonts } {
+): { fileName: string; fallbackStandard: StandardFontsEnum } {
   const needsDevanagari =
     containsDevanagari(text) ||
     fontFamily === 'noto_sans_devanagari' ||
@@ -208,7 +210,8 @@ function wrapTextToWidth(
 function drawEditOnPdfPage(
   page: PDFPage,
   edit: PdfTextEditOperation,
-  font: PDFFont
+  font: PDFFont,
+  rgb: PdfLibModule['rgb']
 ): void {
   // Align with PDF.js visible viewport (CropBox when defined, otherwise MediaBox)
   const cropBox = page.getCropBox();
@@ -330,6 +333,10 @@ export async function exportEditedPdf(
   const onProgress = options?.onProgress;
   const fontLoader = options?.fontLoader ?? defaultBrowserFontLoader;
 
+  onProgress?.(4, 'Loading PDF export engine...');
+  const { getPdfExportEngine } = await import('./pdfExportEngine');
+  const { PDFDocument, rgb, StandardFonts, fontkit } = getPdfExportEngine();
+
   onProgress?.(8, 'Reading original PDF document...');
 
   const originalBytes =
@@ -380,7 +387,13 @@ export async function exportEditedPdf(
 
   // Pre-embed required TTF fonts once per unique font file
   const getOrEmbedFont = async (edit: PdfTextEditOperation): Promise<PDFFont> => {
-    const resolved = resolveFontFileName(edit.fontFamily, edit.bold, edit.italic, edit.text);
+    const resolved = resolveFontFileName(
+      StandardFonts,
+      edit.fontFamily,
+      edit.bold,
+      edit.italic,
+      edit.text
+    );
     const existing = embeddedFontCache.get(resolved.fileName);
     if (existing) return existing;
 
@@ -413,7 +426,7 @@ export async function exportEditedPdf(
         edit.kind === 'delete'
           ? await pdfDoc.embedFont(StandardFonts.Helvetica)
           : await getOrEmbedFont(edit);
-      drawEditOnPdfPage(page, edit, font);
+      drawEditOnPdfPage(page, edit, font, rgb);
       processed++;
       const pct =
         totalEditsToApply > 0 ? 25 + Math.round((processed / totalEditsToApply) * 55) : 75;

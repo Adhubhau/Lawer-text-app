@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <rect width="512" height="512" rx="96" fill="#002046" />
+  <rect x="32" y="32" width="448" height="448" rx="76" fill="none" stroke="#1E3A5F" stroke-width="6" />
+  <!-- Scales of Justice (Temporary Phase 1 Brand Mark — replace with final brand artwork) -->
+  <g stroke="#FFFFFF" stroke-width="22" stroke-linecap="round" stroke-linejoin="round" fill="none">
+    <line x1="256" y1="108" x2="256" y2="386" />
+    <line x1="138" y1="168" x2="374" y2="168" stroke="#D4AF37" stroke-width="20" />
+    <path d="M156 168 L112 274 L200 274 Z" />
+    <path d="M356 168 L312 274 L400 274 Z" />
+    <path d="M112 274 Q156 306 200 274" fill="#FFFFFF" fill-opacity="0.18" />
+    <path d="M312 274 Q356 306 400 274" fill="#FFFFFF" fill-opacity="0.18" />
+    <line x1="176" y1="386" x2="336" y2="386" />
+  </g>
+  <circle cx="256" cy="108" r="14" fill="#D4AF37" />
+</svg>

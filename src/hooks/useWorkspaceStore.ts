@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createEmptyMatter, DEFAULT_SETTINGS } from '../data/initialWorkspace';
+import { DexieWorkspaceRepository } from '../services/db/dexieWorkspaceRepository';
 import { createWorkspaceRepository } from '../services/repository/firebaseWorkspaceRepository';
 import { DeleteDocumentOptions } from '../services/repository/workspaceRepository';
 import { pdfStorageProvider } from '../services/storage';
@@ -20,7 +21,10 @@ import {
   DocumentPage,
   LegalDocument,
   MatterWorkspace,
+  PdfHighlightRect,
+  PdfStrokePoint,
   PdfTool,
+  StrokeCoordSpace,
   TextSpanAnnotation,
   WorkspaceSettings,
 } from '../types/workspace';
@@ -103,6 +107,8 @@ export function useWorkspaceStore(userId: string | null) {
   const [settings, setSettings] = useState<WorkspaceSettings>(() => ({ ...DEFAULT_SETTINGS }));
   const [hydratedForUserId, setHydratedForUserId] = useState<string | null>(null);
   const [saveStatus, setSaveStatus] = useState<'saved' | 'saving'>('saved');
+  const [migrationError, setMigrationError] = useState<string | null>(null);
+  const [retryingMigration, setRetryingMigration] = useState(false);
 
   const [activeTool, setActiveTool] = useState<PdfTool>('highlight');
   const [activeColor, setActiveColor] = useState<AnnotationColor>(
@@ -164,6 +170,15 @@ export function useWorkspaceStore(userId: string | null) {
       .loadWorkspace(userId)
       .then((snapshot) => {
         if (!active) return;
+        const migrationRes = repository.getLastMigrationResult?.(userId);
+        if (migrationRes?.status === 'failed') {
+          setMigrationError(
+            migrationRes.error ||
+              'Local database upgrade paused. Your previous browser data is preserved.'
+          );
+        } else {
+          setMigrationError(null);
+        }
         const migratedMatter = migrateLegacySharedCanvas(
           snapshot.matter,
           snapshot.settings.showGridDots
@@ -831,7 +846,19 @@ export function useWorkspaceStore(userId: string | null) {
   );
 
   const addStroke = useCallback(
-    (docId: string, pageNumber: number, points: Array<{ x: number; y: number }>) => {
+    (
+      docId: string,
+      pageNumber: number,
+      points: PdfStrokePoint[],
+      options?: {
+        color?: string;
+        width?: number;
+        opacity?: number;
+        tool?: 'pen' | 'highlighter';
+        coordSpace?: StrokeCoordSpace;
+      }
+    ) => {
+      if (points.length === 0) return;
       commitChange(
         (m) => ({
           ...m,
@@ -842,8 +869,41 @@ export function useWorkspaceStore(userId: string | null) {
                   ...d,
                   strokes: [
                     ...d.strokes,
-                    { id: `stroke-${Date.now()}`, pageNumber, points, color: '#2563EB' },
+                    {
+                      id: `stroke-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                      pageNumber,
+                      points,
+                      color: options?.color ?? '#2563EB',
+                      width: options?.width,
+                      opacity: options?.opacity,
+                      tool: options?.tool,
+                      coordSpace: options?.coordSpace,
+                    },
                   ],
+                }
+          ),
+        }),
+        true
+      );
+    },
+    [commitChange]
+  );
+
+  const deleteStrokes = useCallback(
+    (docId: string, pageNumber: number, strokeIds: string[]) => {
+      if (strokeIds.length === 0) return;
+      const removeSet = new Set(strokeIds);
+      commitChange(
+        (m) => ({
+          ...m,
+          documents: m.documents.map((d) =>
+            d.id !== docId
+              ? d
+              : {
+                  ...d,
+                  strokes: d.strokes.filter(
+                    (s) => !(s.pageNumber === pageNumber && removeSet.has(s.id))
+                  ),
                 }
           ),
         }),
@@ -866,6 +926,81 @@ export function useWorkspaceStore(userId: string | null) {
         }),
         true
       );
+    },
+    [commitChange]
+  );
+
+  const addImageClipCard = useCallback(
+    ({
+      docId,
+      pageNumber,
+      clipBlobId,
+      clipRect,
+      imageWidth,
+      imageHeight,
+      citation,
+      caption,
+    }: {
+      docId: string;
+      pageNumber: number;
+      clipBlobId: string;
+      clipRect: PdfHighlightRect;
+      imageWidth: number;
+      imageHeight: number;
+      citation?: string;
+      caption?: string;
+    }) => {
+      const cardId = `clip-card-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      commitChange((m) => {
+        const existingDocCards = m.canvasesByDocId?.[docId]?.cards ?? [];
+        const clipCount = existingDocCards.filter((c) => c.type === 'image_clip').length + 1;
+        const offset = (existingDocCards.length % 5) * 26;
+        const newCard: CanvasCard = {
+          id: cardId,
+          documentId: docId,
+          type: 'image_clip',
+          x: 64 + offset,
+          y: 52 + offset,
+          width: 312,
+          badgeText: `Region Clip • p. ${pageNumber}`,
+          badgeTone: 'blue',
+          categoryLabel: `Clip #${clipCount}`,
+          title: caption?.trim() || `Page ${pageNumber} Region Excerpt`,
+          body: '',
+          footerMeta: citation || `Page ${pageNumber}`,
+          highlightedBorder: true,
+          clipBlobId,
+          clipRect,
+          imageWidth,
+          imageHeight,
+          jumpTarget: {
+            docId,
+            pageNumber,
+            paragraphId: '',
+            label: `Jump to p. ${pageNumber}`,
+          },
+        };
+
+        return updateDocumentCanvas(
+          m,
+          docId,
+          (canvas) => ({
+            ...canvas,
+            cards: [...canvas.cards, newCard],
+          }),
+          settingsRef.current.showGridDots
+        );
+      }, true);
+
+      setFocusedCardId(cardId);
+      if (focusCardTimerRef.current !== null) {
+        window.clearTimeout(focusCardTimerRef.current);
+      }
+      focusCardTimerRef.current = window.setTimeout(() => {
+        setFocusedCardId(null);
+        focusCardTimerRef.current = null;
+      }, 1800);
+      return cardId;
     },
     [commitChange]
   );
@@ -1318,12 +1453,56 @@ export function useWorkspaceStore(userId: string | null) {
     setActiveColor(fresh.settings.defaultHighlightColor);
   }, [repository, userId]);
 
+  const retryMigration = useCallback(async () => {
+    if (!userId || !repository.retryMigration) return;
+    setRetryingMigration(true);
+    try {
+      const res = await repository.retryMigration(userId);
+      if (res.status === 'failed') {
+        setMigrationError(
+          res.error || 'Local database upgrade still could not complete. Legacy data remains safe.'
+        );
+      } else {
+        setMigrationError(null);
+        const reloaded = await repository.loadWorkspace(userId);
+        const migratedMatter = migrateLegacySharedCanvas(
+          reloaded.matter,
+          reloaded.settings.showGridDots
+        );
+        lastSavedSignatureRef.current = buildPersistSignature(migratedMatter, reloaded.settings);
+        setHistory({ matter: migratedMatter, past: [], future: [] });
+        setSettings(reloaded.settings);
+      }
+    } finally {
+      setRetryingMigration(false);
+    }
+  }, [repository, userId]);
+
+  const reloadWorkspaceFromLocal = useCallback(async () => {
+    if (!userId) return;
+    const localRepo = new DexieWorkspaceRepository();
+    const reloaded = await localRepo.loadWorkspace(userId);
+    const migratedMatter = migrateLegacySharedCanvas(
+      reloaded.matter,
+      reloaded.settings.showGridDots
+    );
+    // Keep lastSavedSignatureRef aligned so restore does not auto-push directly to Firestore
+    lastSavedSignatureRef.current = buildPersistSignature(migratedMatter, reloaded.settings);
+    setHistory({ matter: migratedMatter, past: [], future: [] });
+    setSettings(reloaded.settings);
+    setActiveColor(reloaded.settings.defaultHighlightColor);
+  }, [userId]);
+
   return {
     matter,
     activeCanvas,
     settings,
     isHydrating: Boolean(userId) && hydratedForUserId !== userId,
     saveStatus,
+    migrationError,
+    retryingMigration,
+    retryMigration,
+    reloadWorkspaceFromLocal,
     canUndo: past.length > 0,
     canRedo: future.length > 0,
     activeTool,
@@ -1349,8 +1528,10 @@ export function useWorkspaceStore(userId: string | null) {
     clearParagraphAnnotations,
     toggleBookmark,
     addStroke,
+    deleteStrokes,
     clearStrokes,
     linkExcerptToCanvas,
+    addImageClipCard,
     updateCards,
     addNoteCard,
     deleteCard,

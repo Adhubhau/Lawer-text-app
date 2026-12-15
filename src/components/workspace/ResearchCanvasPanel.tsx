@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { loadRegionClipBlob } from '../../services/pdf/pdfRegionClipService';
 import { DEFAULT_CANVAS_VIEWPORT } from '../../services/workspace/documentCanvasUtils';
 import {
   CanvasCard,
@@ -15,7 +16,90 @@ import { WorkspaceCard } from '../ui/WorkspaceCard';
 const EMPTY_CARDS: CanvasCard[] = [];
 const EMPTY_LINKS: CanvasLink[] = [];
 
+const ImageClipBlobPreview: React.FC<{
+  ownerId: string | null;
+  clipBlobId?: string;
+  alt: string;
+  width?: number;
+  height?: number;
+}> = ({ ownerId, clipBlobId, alt, width, height }) => {
+  const [objectUrl, setObjectUrl] = useState<string | null>(null);
+  const [status, setStatus] = useState<'loading' | 'ready' | 'missing'>('loading');
+
+  useEffect(() => {
+    let cancelled = false;
+    let activeUrl: string | null = null;
+
+    if (!ownerId || !clipBlobId) {
+      setObjectUrl(null);
+      setStatus('missing');
+      return;
+    }
+
+    setStatus('loading');
+    void loadRegionClipBlob(ownerId, clipBlobId)
+      .then((record) => {
+        if (cancelled) return;
+        if (!record?.blob) {
+          setObjectUrl(null);
+          setStatus('missing');
+          return;
+        }
+        activeUrl = URL.createObjectURL(record.blob);
+        setObjectUrl(activeUrl);
+        setStatus('ready');
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setObjectUrl(null);
+          setStatus('missing');
+        }
+      });
+
+    return () => {
+      cancelled = true;
+      if (activeUrl) {
+        URL.revokeObjectURL(activeUrl);
+      }
+    };
+  }, [ownerId, clipBlobId]);
+
+  if (status === 'loading') {
+    return (
+      <div className="w-full h-28 rounded border border-outline-variant/50 bg-surface-container-low flex items-center justify-center gap-1.5 text-on-surface-variant font-label text-label-sm">
+        <span className="material-symbols-outlined text-[15px] animate-spin">progress_activity</span>
+        Loading clip...
+      </div>
+    );
+  }
+
+  if (status === 'missing' || !objectUrl) {
+    return (
+      <div className="w-full py-5 px-3 rounded border border-dashed border-outline-variant bg-surface-container-low text-center text-on-surface-variant font-body text-body-xs">
+        Region clip binary not available on this device.
+      </div>
+    );
+  }
+
+  return (
+    <div className="w-full rounded border border-outline-variant/60 bg-white overflow-hidden">
+      <img
+        src={objectUrl}
+        alt={alt}
+        draggable={false}
+        className="w-full h-auto max-h-64 object-contain block select-none"
+        style={
+          width && height
+            ? { aspectRatio: `${width} / ${height}` }
+            : undefined
+        }
+      />
+    </div>
+  );
+};
+
 interface ResearchCanvasPanelProps {
+  userId?: string | null;
   activeDocId: string;
   activeDocFilename?: string;
   canvasState: DocumentCanvasState | null;
@@ -127,6 +211,7 @@ const BADGE_CLASSES: Record<CardTagTone, string> = {
 };
 
 export const ResearchCanvasPanel: React.FC<ResearchCanvasPanelProps> = ({
+  userId = null,
   activeDocId,
   activeDocFilename,
   canvasState,
@@ -1135,9 +1220,78 @@ export const ResearchCanvasPanel: React.FC<ResearchCanvasPanelProps> = ({
                   </>
                 )}
 
+                {/* CARD TYPE: IMAGE CLIP EXCERPT */}
+                {card.type === 'image_clip' && (
+                  <>
+                    <header className="flex items-center justify-between gap-gutter-sm">
+                      <span
+                        className={`px-2 py-0.5 font-mono text-mono-sm rounded uppercase tracking-wider font-medium ${BADGE_CLASSES[card.badgeTone]}`}
+                      >
+                        {card.badgeText ?? `Region Clip • p. ${card.jumpTarget?.pageNumber ?? 1}`}
+                      </span>
+                      <span className="font-label text-label-sm uppercase tracking-wider text-on-surface-variant">
+                        {card.categoryLabel ?? 'PDF Clip'}
+                      </span>
+                    </header>
+
+                    <ImageClipBlobPreview
+                      ownerId={userId}
+                      clipBlobId={card.clipBlobId}
+                      alt={card.title || `PDF clip page ${card.jumpTarget?.pageNumber ?? 1}`}
+                      width={card.imageWidth}
+                      height={card.imageHeight}
+                    />
+
+                    {isEditing ? (
+                      <input
+                        type="text"
+                        value={card.title ?? ''}
+                        onChange={(e) => updateCardField(card.id, { title: e.target.value })}
+                        placeholder="Add caption or legal note..."
+                        onPointerDown={(e) => e.stopPropagation()}
+                        className="w-full px-2 py-1 text-body-xs font-body bg-surface-container-low border border-outline-variant rounded outline-none focus:border-primary"
+                      />
+                    ) : (
+                      card.title && (
+                        <p className="font-body text-body-xs font-medium text-on-surface leading-snug">
+                          {card.title}
+                        </p>
+                      )
+                    )}
+
+                    <footer className="flex items-center justify-between gap-2 pt-gutter-xs border-t border-outline-variant/40">
+                      <span className="font-mono text-mono-sm text-on-surface-variant truncate">
+                        {card.footerMeta ??
+                          (card.imageWidth && card.imageHeight
+                            ? `${card.imageWidth}×${card.imageHeight}px`
+                            : 'Local Clip')}
+                      </span>
+                      {card.jumpTarget && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onJumpToPdf(
+                              card.jumpTarget!.docId,
+                              card.jumpTarget!.pageNumber,
+                              card.jumpTarget!.paragraphId
+                            );
+                          }}
+                          className="inline-flex items-center gap-1 font-label text-label-sm font-semibold text-accent-blue hover:underline cursor-pointer shrink-0"
+                        >
+                          <span className="material-symbols-outlined text-[14px]">
+                            open_in_new
+                          </span>
+                          {card.jumpTarget.label}
+                        </button>
+                      )}
+                    </footer>
+                  </>
+                )}
+
                 {isEditing && card.type !== 'editable_note' && (
                   <div className="flex items-center justify-between pt-1.5 border-t border-outline-variant/40">
-                    {card.type === 'excerpt' ? (
+                    {card.type === 'excerpt' || card.type === 'image_clip' ? (
                       <div className="flex items-center gap-1">
                         {(['blue', 'emerald', 'rose', 'amber'] as CardTagTone[]).map((tone) => (
                           <button

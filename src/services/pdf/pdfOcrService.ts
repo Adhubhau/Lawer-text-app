@@ -1,6 +1,6 @@
 import { OPS } from 'pdfjs-dist/legacy/build/pdf.mjs';
 import type { PDFDocumentProxy, PDFPageProxy } from 'pdfjs-dist/legacy/build/pdf.mjs';
-import { createWorker } from 'tesseract.js';
+import type { Worker as TesseractWorker } from 'tesseract.js';
 import { OcrLanguageMode, OcrRecognizedBlock } from '../../types/pdfEditor';
 
 export interface ScannedPageAnalysis {
@@ -113,7 +113,7 @@ export async function runOcrOnPdfPage(
   canvas.width = Math.max(1, Math.floor(viewport.width));
   canvas.height = Math.max(1, Math.floor(viewport.height));
 
-  let worker: Awaited<ReturnType<typeof createWorker>> | null = null;
+  let worker: TesseractWorker | null = null;
 
   try {
     const ctx = canvas.getContext('2d', { alpha: false });
@@ -135,6 +135,8 @@ export async function runOcrOnPdfPage(
       stage: `Loading OCR engine (${language})...`,
       percent: 15,
     });
+
+    const { createWorker } = await import('tesseract.js');
 
     try {
       worker = await createWorker(language, 1, {

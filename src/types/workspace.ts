@@ -3,7 +3,9 @@ export type PdfTool =
   | 'highlight'
   | 'underline'
   | 'strikeout'
-  | 'draw';
+  | 'draw'
+  | 'eraser'
+  | 'clip';
 
 export type AnnotationColor = 'amber' | 'blue' | 'emerald' | 'rose';
 
@@ -36,11 +38,36 @@ export interface DocumentParagraph {
   annotations: TextSpanAnnotation[];
 }
 
+export type StrokeCoordSpace = 'svg_1000' | 'normalized_01';
+
+export type PdfInkTool = 'pen' | 'highlighter' | 'eraser';
+
+export interface PdfStrokePoint {
+  x: number;
+  y: number;
+  pressure?: number;
+  tiltX?: number;
+  tiltY?: number;
+}
+
+export interface PdfInkSettings {
+  tool: PdfInkTool;
+  color: string;
+  width: number;
+  stylusOnly: boolean;
+  fingerDraw: boolean;
+}
+
 export interface FreehandStroke {
   id: string;
   pageNumber: number;
-  points: Array<{ x: number; y: number }>;
+  points: PdfStrokePoint[];
   color: string;
+  /** Legacy strokes omit coordSpace and use 0-1000 SVG coordinates; Phase 2 strokes use normalized 0-1 coordinates */
+  coordSpace?: StrokeCoordSpace;
+  width?: number;
+  opacity?: number;
+  tool?: 'pen' | 'highlighter';
 }
 
 export interface DocumentPage {
@@ -93,7 +120,7 @@ export interface LegalDocument {
   strokes: FreehandStroke[];
 }
 
-export type CanvasCardType = 'excerpt' | 'sticky' | 'editable_note';
+export type CanvasCardType = 'excerpt' | 'sticky' | 'editable_note' | 'image_clip';
 export type CardTagTone = 'blue' | 'emerald' | 'rose' | 'amber' | 'neutral';
 
 export interface CanvasCard {
@@ -118,6 +145,14 @@ export interface CanvasCard {
     label: string;
   };
   highlightedBorder?: boolean;
+  /** Local-only Dexie clipBlobs reference for type === 'image_clip' (never sent to Firestore) */
+  clipBlobId?: string;
+  /** Normalized 0-1 source rectangle on the PDF page */
+  clipRect?: PdfHighlightRect;
+  /** Raster width in pixels of the captured PNG clip */
+  imageWidth?: number;
+  /** Raster height in pixels of the captured PNG clip */
+  imageHeight?: number;
 }
 
 export interface CanvasLink {

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
 import { useGoogleDrive } from '../../context/GoogleDriveContext';
 import { UseFirebaseStatusState } from '../../hooks/useFirebaseStatus';
 import { DriveTransferProgress } from '../../services/drive';
@@ -15,15 +15,25 @@ import {
   getCanvasSummaryForDoc,
 } from '../../services/workspace/documentCanvasUtils';
 import {
+  buildLegalResearchMarkdown,
+  createWorkspaceBackup,
+  MAX_BACKUP_FILE_BYTES,
+  PortabilityProgress,
+  restoreWorkspaceBackup,
+} from '../../services/portability/workspacePortability';
+import {
   AnnotationColor,
-  CanvasCard,
   DocumentPage,
   LegalDocument,
   MatterWorkspace,
   WorkspaceSettings,
 } from '../../types/workspace';
 import { Button } from '../ui/Button';
-import { DriveFileManagerView } from './DriveFileManagerView';
+import { PWAInstallButton } from '../pwa/PWAInstallButton';
+
+const LazyDriveFileManagerView = lazy(() =>
+  import('./DriveFileManagerView').then((m) => ({ default: m.DriveFileManagerView }))
+);
 
 export type ActiveDialog =
   | 'add_doc'
@@ -51,69 +61,7 @@ interface WorkspaceDialogsProps {
   onDeleteDocumentPermanently: (docId: string, options?: DeleteDocumentOptions) => Promise<void>;
   onUpdateSettings: (patch: Partial<WorkspaceSettings>) => void;
   onResetWorkspace: () => void;
-}
-
-function appendCardsToMarkdown(lines: string[], cards: CanvasCard[]): void {
-  for (const card of cards) {
-    if (card.type === 'excerpt') {
-      lines.push(`#### ${card.badgeText ?? 'Excerpt'} — ${card.categoryLabel ?? ''}`);
-      lines.push(`> ${card.body ?? ''}`);
-      if (card.footerMeta) lines.push(`*Source: ${card.footerMeta}*`);
-      lines.push('');
-    } else if (card.type === 'sticky') {
-      lines.push(`#### Note: ${card.title ?? 'Sticky Note'}`);
-      lines.push(`${card.body ?? ''}`);
-      lines.push('');
-    } else if (card.type === 'editable_note') {
-      lines.push(`#### ${card.title ?? 'Written Submissions'}`);
-      for (const b of card.bullets ?? []) {
-        lines.push(`- ${b}`);
-      }
-      lines.push('');
-    }
-  }
-}
-
-function buildMarkdownBrief(matter: MatterWorkspace): string {
-  const lines: string[] = [];
-  lines.push(`# ${matter.title}`);
-  if (matter.court) lines.push(`${matter.court}`);
-  lines.push('');
-  lines.push('## Authorities Referenced');
-  const allDocs = [...matter.documents, ...(matter.closedDocuments ?? [])];
-  for (const doc of allDocs) {
-    lines.push(`- **${doc.filename}** (${doc.totalPages} pages)`);
-  }
-  lines.push('');
-  lines.push('## Research Canvases by PDF Document');
-
-  const docNameById = new Map<string, string>();
-  for (const doc of allDocs) {
-    docNameById.set(doc.id, doc.filename);
-  }
-
-  const canvasEntries = Object.entries(matter.canvasesByDocId ?? {}).filter(
-    ([, canvas]) => canvas && canvas.cards.length > 0
-  );
-
-  if (canvasEntries.length === 0 && matter.cards.length > 0) {
-    appendCardsToMarkdown(lines, matter.cards);
-  } else {
-    for (const [docId, canvas] of canvasEntries) {
-      const heading = docNameById.get(docId) ?? `Archived Canvas (${docId})`;
-      lines.push(`### ${heading}`);
-      lines.push('');
-      appendCardsToMarkdown(lines, canvas.cards);
-    }
-  }
-
-  if (matter.legacySharedCanvas && matter.legacySharedCanvas.cards.length > 0) {
-    lines.push('### Preserved Legacy Notes');
-    lines.push('');
-    appendCardsToMarkdown(lines, matter.legacySharedCanvas.cards);
-  }
-
-  return lines.join('\n');
+  onWorkspaceRestored?: () => Promise<void> | void;
 }
 
 export const WorkspaceDialogs: React.FC<WorkspaceDialogsProps> = ({
@@ -133,6 +81,7 @@ export const WorkspaceDialogs: React.FC<WorkspaceDialogsProps> = ({
   onDeleteDocumentPermanently,
   onUpdateSettings,
   onResetWorkspace,
+  onWorkspaceRestored,
 }) => {
   const googleDrive = useGoogleDrive();
   const [docFilename, setDocFilename] = useState('');
@@ -168,6 +117,14 @@ export const WorkspaceDialogs: React.FC<WorkspaceDialogsProps> = ({
   const [copiedShare, setCopiedShare] = useState(false);
   const [copiedExport, setCopiedExport] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
+  const [includeBackupPdfs, setIncludeBackupPdfs] = useState(true);
+  const [backupBusy, setBackupBusy] = useState(false);
+  const [restoreBusy, setRestoreBusy] = useState(false);
+  const [portabilityProgress, setPortabilityProgress] = useState<PortabilityProgress | null>(null);
+  const [portabilityNotice, setPortabilityNotice] = useState<string | null>(null);
+  const [portabilityWarnings, setPortabilityWarnings] = useState<string[]>([]);
+  const [portabilityError, setPortabilityError] = useState<string | null>(null);
+  const restoreFileInputRef = useRef<HTMLInputElement | null>(null);
   const copyShareTimerRef = useRef<number | null>(null);
   const copyExportTimerRef = useRef<number | null>(null);
 
@@ -210,7 +167,7 @@ export const WorkspaceDialogs: React.FC<WorkspaceDialogsProps> = ({
     };
   }, [activeDialog, firebaseStatus.user?.uid, matter.documents.length, matter.closedDocuments?.length]);
 
-  const markdownBrief = useMemo(() => buildMarkdownBrief(matter), [matter]);
+  const markdownBrief = useMemo(() => buildLegalResearchMarkdown(matter), [matter]);
   const totalCanvasCounts = useMemo(() => {
     const retained = getAllRetainedCanvasCardsAndLinks(matter);
     return {
@@ -594,14 +551,25 @@ export const WorkspaceDialogs: React.FC<WorkspaceDialogsProps> = ({
 
         <div className="p-5 sm:p-6 overflow-y-auto flex-1 flex flex-col gap-5">
           {activeDialog === 'drive_files' && (
-            <DriveFileManagerView
-              userId={firebaseStatus.user?.uid ?? null}
-              matter={matter}
-              onAddDocument={onAddDocument}
-              onSelectDocument={onSelectDocument}
-              onReopenDocument={onReopenDocument}
-              onCloseDialog={onClose}
-            />
+            <Suspense
+              fallback={
+                <div className="py-10 flex flex-col items-center justify-center gap-2 text-body-sm text-on-surface-variant">
+                  <span className="material-symbols-outlined text-[22px] text-primary animate-spin" aria-hidden="true">
+                    progress_activity
+                  </span>
+                  <span>Loading Google Drive file manager...</span>
+                </div>
+              }
+            >
+              <LazyDriveFileManagerView
+                userId={firebaseStatus.user?.uid ?? null}
+                matter={matter}
+                onAddDocument={onAddDocument}
+                onSelectDocument={onSelectDocument}
+                onReopenDocument={onReopenDocument}
+                onCloseDialog={onClose}
+              />
+            </Suspense>
           )}
 
           {activeDialog === 'add_doc' && (
@@ -1356,59 +1324,254 @@ export const WorkspaceDialogs: React.FC<WorkspaceDialogsProps> = ({
           )}
 
           {activeDialog === 'export' && (
-            <div className="flex flex-col gap-4">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="font-body text-body-sm text-on-surface-variant">
-                  Compiled from {totalCanvasCounts.cardCount} canvas cards across{' '}
-                  {matter.documents.length + (matter.closedDocuments?.length ?? 0)} PDF authorities.
-                </span>
-                <div className="flex flex-wrap items-center gap-2">
-                  <Button
-                    variant="secondary"
-                    onClick={() => {
-                      navigator.clipboard?.writeText(markdownBrief);
-                      setCopiedExport(true);
-                      if (copyExportTimerRef.current !== null) {
-                        window.clearTimeout(copyExportTimerRef.current);
+            <div className="flex flex-col gap-5">
+              {/* Section 1: Markdown Legal Research Summary */}
+              <div className="flex flex-col gap-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="font-title text-title-sm text-primary">
+                      Export Markdown Summary
+                    </div>
+                    <span className="font-body text-body-sm text-on-surface-variant">
+                      Legal research brief compiled from {totalCanvasCounts.cardCount} canvas cards,
+                      highlights, bookmarks, and links across{' '}
+                      {matter.documents.length + (matter.closedDocuments?.length ?? 0)} PDF
+                      authorities.
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                      variant="secondary"
+                      onClick={() => {
+                        navigator.clipboard?.writeText(markdownBrief);
+                        setCopiedExport(true);
+                        if (copyExportTimerRef.current !== null) {
+                          window.clearTimeout(copyExportTimerRef.current);
+                        }
+                        copyExportTimerRef.current = window.setTimeout(() => {
+                          setCopiedExport(false);
+                          copyExportTimerRef.current = null;
+                        }, 2000);
+                      }}
+                    >
+                      {copiedExport ? 'Copied' : 'Copy Markdown'}
+                    </Button>
+                    <Button
+                      variant="primary"
+                      icon="description"
+                      onClick={() =>
+                        handleDownloadFile(
+                          markdownBrief,
+                          `${matter.id}-research-summary.md`,
+                          'text/markdown;charset=utf-8'
+                        )
                       }
-                      copyExportTimerRef.current = window.setTimeout(() => {
-                        setCopiedExport(false);
-                        copyExportTimerRef.current = null;
-                      }, 2000);
-                    }}
-                  >
-                    {copiedExport ? 'Copied' : 'Copy Markdown'}
-                  </Button>
-                  <Button
-                    variant="secondary"
-                    onClick={() =>
-                      handleDownloadFile(
-                        JSON.stringify(matter, null, 2),
-                        `${matter.id}.json`,
-                        'application/json'
-                      )
-                    }
-                  >
-                    JSON
-                  </Button>
-                  <Button
-                    variant="primary"
-                    onClick={() =>
-                      handleDownloadFile(
-                        markdownBrief,
-                        `${matter.id}-brief.md`,
-                        'text/markdown'
-                      )
-                    }
-                  >
-                    Download Brief (.md)
-                  </Button>
+                    >
+                      Export Markdown Summary
+                    </Button>
+                  </div>
                 </div>
+
+                <pre className="p-4 rounded border border-outline-variant bg-surface-container-low font-mono text-mono-sm text-on-surface whitespace-pre-wrap max-h-60 overflow-y-auto">
+                  {markdownBrief}
+                </pre>
               </div>
 
-              <pre className="p-4 rounded border border-outline-variant bg-surface-container-low font-mono text-mono-sm text-on-surface whitespace-pre-wrap max-h-80 overflow-y-auto">
-                {markdownBrief}
-              </pre>
+              {/* Section 2: Full Workspace Backup & Safe Restore */}
+              <div className="p-4 rounded border border-outline-variant bg-surface-container-low flex flex-col gap-3">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <div className="font-title text-title-sm text-primary">
+                      Full Workspace Backup &amp; Restore (.lawyertext.json)
+                    </div>
+                    <p className="text-body-sm text-on-surface-variant mt-0.5">
+                      Download a versioned backup containing your PDFs, per-document canvases,
+                      cards, links, highlights, bookmarks, ink strokes, and PDF edit sessions.
+                      Credentials and OAuth tokens are never exported.
+                    </p>
+                  </div>
+                </div>
+
+                <label className="flex items-center gap-2 text-body-sm text-on-surface cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={includeBackupPdfs}
+                    disabled={backupBusy || restoreBusy}
+                    onChange={(e) => setIncludeBackupPdfs(e.target.checked)}
+                    className="w-4 h-4 accent-primary cursor-pointer shrink-0"
+                  />
+                  <span>
+                    Include local PDF file binaries in backup (up to 50 MB per PDF / 120 MB total)
+                  </span>
+                </label>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    variant="primary"
+                    icon="download"
+                    disabled={backupBusy || restoreBusy || !firebaseStatus.user?.uid}
+                    onClick={async () => {
+                      const uid = firebaseStatus.user?.uid;
+                      if (!uid) {
+                        setPortabilityError('Sign in to download a full workspace backup.');
+                        return;
+                      }
+                      setBackupBusy(true);
+                      setPortabilityError(null);
+                      setPortabilityNotice(null);
+                      setPortabilityWarnings([]);
+                      try {
+                        const result = await createWorkspaceBackup({
+                          userId: uid,
+                          matter,
+                          settings,
+                          includePdfBinaries: includeBackupPdfs,
+                          onProgress: (p) => setPortabilityProgress(p),
+                        });
+                        handleDownloadFile(
+                          result.json,
+                          result.filename,
+                          'application/json;charset=utf-8'
+                        );
+                        setPortabilityWarnings(result.warnings);
+                        setPortabilityNotice(
+                          `Backup downloaded (${result.backup.metadata.documentCount} docs, ${
+                            result.backup.metadata.canvasCount
+                          } canvases, ${result.backup.metadata.pdfBinaryCount} PDF binaries).`
+                        );
+                      } catch (err) {
+                        setPortabilityError(
+                          err instanceof Error
+                            ? err.message
+                            : 'Failed to create workspace backup.'
+                        );
+                      } finally {
+                        setBackupBusy(false);
+                      }
+                    }}
+                  >
+                    {backupBusy ? 'Creating Backup...' : 'Download Full Workspace Backup'}
+                  </Button>
+
+                  <Button
+                    variant="secondary"
+                    icon="upload"
+                    disabled={backupBusy || restoreBusy || !firebaseStatus.user?.uid}
+                    onClick={() => restoreFileInputRef.current?.click()}
+                  >
+                    {restoreBusy ? 'Restoring...' : 'Restore Workspace Backup'}
+                  </Button>
+
+                  <input
+                    ref={restoreFileInputRef}
+                    type="file"
+                    accept=".json,application/json"
+                    className="hidden"
+                    aria-label="Select Lawyer Text backup JSON file"
+                    onChange={async (e) => {
+                      const file = e.target.files?.[0];
+                      e.target.value = '';
+                      if (!file) return;
+                      const uid = firebaseStatus.user?.uid;
+                      if (!uid) {
+                        setPortabilityError('Sign in to restore a workspace backup.');
+                        return;
+                      }
+                      if (file.size > MAX_BACKUP_FILE_BYTES) {
+                        setPortabilityError(
+                          `Selected backup (${formatBytes(
+                            file.size
+                          )}) exceeds the maximum supported size of ${formatBytes(
+                            MAX_BACKUP_FILE_BYTES
+                          )}.`
+                        );
+                        return;
+                      }
+                      setRestoreBusy(true);
+                      setPortabilityError(null);
+                      setPortabilityNotice(null);
+                      setPortabilityWarnings([]);
+                      try {
+                        const rawJson = await file.text();
+                        const restored = await restoreWorkspaceBackup({
+                          userId: uid,
+                          rawJson,
+                          rawByteLength: file.size,
+                          onProgress: (p) => setPortabilityProgress(p),
+                        });
+                        if (onWorkspaceRestored) {
+                          await onWorkspaceRestored();
+                        }
+                        setPortabilityWarnings(restored.warnings);
+                        setPortabilityNotice(
+                          `Safely merged ${restored.restoredDocumentCount} document${
+                            restored.restoredDocumentCount === 1 ? '' : 's'
+                          }, ${restored.restoredCanvasCount} canvas${
+                            restored.restoredCanvasCount === 1 ? '' : 'es'
+                          }, and ${restored.restoredPdfBinaryCount} local PDF${
+                            restored.restoredPdfBinaryCount === 1 ? '' : 's'
+                          } into your workspace without overwriting existing files.`
+                        );
+                      } catch (err) {
+                        setPortabilityError(
+                          err instanceof Error
+                            ? err.message
+                            : 'Failed to restore workspace backup.'
+                        );
+                      } finally {
+                        setRestoreBusy(false);
+                      }
+                    }}
+                  />
+                </div>
+
+                <p className="text-label-sm text-on-surface-variant">
+                  Safe restore merges into your current signed-in workspace using fresh IDs so
+                  existing documents are never overwritten. Restored PDFs are stored locally on
+                  this device with foreign Google Drive links stripped.
+                </p>
+
+                {(backupBusy || restoreBusy) && portabilityProgress && (
+                  <div className="flex flex-col gap-1.5">
+                    <div className="flex items-center justify-between text-label-sm text-on-surface-variant">
+                      <span>{portabilityProgress.message}</span>
+                      <span className="font-mono tabular-nums">{portabilityProgress.percent}%</span>
+                    </div>
+                    <div className="h-1.5 w-full rounded bg-surface-container-highest overflow-hidden">
+                      <div
+                        className="h-full bg-accent-blue transition-all duration-150"
+                        style={{ width: `${Math.min(100, Math.max(0, portabilityProgress.percent))}%` }}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {portabilityError && (
+                  <div
+                    role="alert"
+                    className="p-2.5 rounded border border-error/35 bg-error-container/40 text-error text-body-sm"
+                  >
+                    {portabilityError}
+                  </div>
+                )}
+
+                {portabilityNotice && (
+                  <div
+                    role="status"
+                    className="p-2.5 rounded border border-success/35 bg-success-container/50 text-success text-body-sm"
+                  >
+                    {portabilityNotice}
+                  </div>
+                )}
+
+                {portabilityWarnings.length > 0 && (
+                  <ul className="p-2.5 rounded border border-warning/35 bg-warning-container/40 text-warning text-body-sm list-disc pl-6 space-y-1">
+                    {portabilityWarnings.map((warn, idx) => (
+                      <li key={idx}>{warn}</li>
+                    ))}
+                  </ul>
+                )}
+              </div>
             </div>
           )}
 
@@ -1775,6 +1938,19 @@ export const WorkspaceDialogs: React.FC<WorkspaceDialogsProps> = ({
                     </button>
                   ))}
                 </div>
+              </div>
+
+              <div className="p-3 rounded border border-outline-variant flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <div className="font-title text-title-sm text-primary">
+                    Installable Web App (PWA) &amp; Local Database
+                  </div>
+                  <div className="text-body-sm text-on-surface-variant">
+                    Workspace data is persisted locally in Dexie IndexedDB for offline reading and
+                    fast startup. Install Lawyer Text for full-screen standalone access.
+                  </div>
+                </div>
+                <PWAInstallButton variant="settings" />
               </div>
 
               <div className="hidden border-t border-outline-variant pt-4 flex-wrap items-center justify-between gap-3">

@@ -1,5 +1,6 @@
 import { createEmptyMatter, DEFAULT_SETTINGS } from '../../data/initialWorkspace';
 import { LegalDocument, MatterWorkspace } from '../../types/workspace';
+import { pdfEditStorage, pdfStorageProvider } from '../storage';
 import { migrateLegacySharedCanvas } from '../workspace/documentCanvasUtils';
 import { DeleteDocumentOptions, WorkspaceRepository, WorkspaceSnapshot } from './workspaceRepository';
 
@@ -85,7 +86,6 @@ export class LocalWorkspaceRepository implements WorkspaceRepository {
     _options?: DeleteDocumentOptions
   ): Promise<void> {
     if (userId) {
-      const { pdfEditStorage, pdfStorageProvider } = await import('../storage');
       if (documentItem.storagePath) {
         await pdfStorageProvider.deletePdf(userId, documentItem.storagePath);
       }

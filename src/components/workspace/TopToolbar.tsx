@@ -3,6 +3,7 @@ import { useGoogleDrive } from '../../context/GoogleDriveContext';
 import { UseFirebaseStatusState } from '../../hooks/useFirebaseStatus';
 import { Button } from '../ui/Button';
 import { IconButton } from '../ui/IconButton';
+import { PWAInstallButton } from '../pwa/PWAInstallButton';
 
 interface TopToolbarProps {
   matterTitle: string;
@@ -507,6 +508,8 @@ export const TopToolbar: React.FC<TopToolbarProps> = ({
         >
           Export
         </Button>
+
+        <PWAInstallButton variant="toolbar" />
 
         <IconButton
           icon="settings"

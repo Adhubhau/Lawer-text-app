@@ -13,7 +13,10 @@
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
     "lint:rules": "eslint firestore.rules",
-    "test": "node scripts/run-audit-tests.mjs"
+    "test": "node scripts/run-audit-tests.mjs && node scripts/run-phase1-tests.mjs && node scripts/run-phase15-tests.mjs && node scripts/run-phase2-tests.mjs",
+    "test:phase1": "node scripts/run-phase1-tests.mjs",
+    "test:phase15": "node scripts/run-phase15-tests.mjs",
+    "test:phase2": "node scripts/run-phase2-tests.mjs"
   },
   "dependencies": {
     "@firebase/eslint-plugin-security-rules": "^0.0.2",
@@ -21,9 +24,11 @@
     "@pdf-lib/fontkit": "^1.1.1",
     "@tailwindcss/vite": "^4.3.3",
     "@vitejs/plugin-react": "^6.1.1",
+    "dexie": "^4.4.7",
     "dotenv": "^17.2.3",
     "eslint": "^10.17.0",
     "express": "^4.21.2",
+    "fake-indexeddb": "^6.2.9",
     "firebase": "^13.5.0",
     "lucide-react": "^0.546.0",
     "motion": "^12.23.24",
@@ -31,8 +36,10 @@
     "pdfjs-dist": "^6.5.438",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
+    "regenerator-runtime": "^0.14.1",
     "tesseract.js": "^7.0.0",
-    "vite": "^8.3.0"
+    "vite": "^8.3.0",
+    "vite-plugin-pwa": "^2.0.0"
   },
   "devDependencies": {
     "@types/node": "^22.14.0",

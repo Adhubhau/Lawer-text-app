@@ -1,3 +1,4 @@
+import type { LegacyMigrationResult } from '../db/legacyMigration';
 import { LegalDocument, MatterWorkspace, WorkspaceSettings } from '../../types/workspace';
 
 export interface WorkspaceSnapshot {
@@ -25,4 +26,6 @@ export interface WorkspaceRepository {
     options?: DeleteDocumentOptions
   ): Promise<void>;
   resetWorkspace(userId: string): Promise<WorkspaceSnapshot>;
+  getLastMigrationResult?(userId: string): LegacyMigrationResult | null;
+  retryMigration?(userId: string): Promise<LegacyMigrationResult>;
 }

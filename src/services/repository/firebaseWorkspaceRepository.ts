@@ -36,7 +36,7 @@ import {
   migrateLegacySharedCanvas,
   normalizeCanvasViewport,
 } from '../workspace/documentCanvasUtils';
-import { LocalWorkspaceRepository } from './localWorkspaceRepository';
+import { DexieWorkspaceRepository } from '../db/dexieWorkspaceRepository';
 import {
   DeleteDocumentOptions,
   WorkspaceRepository,
@@ -107,6 +107,53 @@ function sanitizeHighlightColor(raw: unknown): 'amber' | 'blue' | 'emerald' | 'r
 function sanitizeCardType(raw: unknown): 'excerpt' | 'sticky' | 'editable_note' {
   if (raw === 'excerpt' || raw === 'sticky') return raw;
   return 'editable_note';
+}
+
+/**
+ * Filters canvas cards and connector links before syncing to Firestore so that:
+ * 1. Local-only `image_clip` cards (backed by binary PNGs in Dexie `clipBlobs`)
+ *    are NEVER written to Firestore (preventing unsupported `cardType`, extra keys,
+ *    or binary/base64 payloads from violating `firestore.rules`).
+ * 2. Connector links referencing an excluded local-only `image_clip` card are also
+ *    excluded so Firestore referential-integrity rules (`exists(.../notes/...)`) never fail.
+ */
+export function filterCardsAndLinksForFirestore(
+  cards: CanvasCard[],
+  links: CanvasLink[]
+): {
+  cards: CanvasCard[];
+  links: CanvasLink[];
+  excludedCardIds: string[];
+  excludedLinkIds: string[];
+} {
+  const excludedSet = new Set<string>();
+  const allowedCards: CanvasCard[] = [];
+
+  for (const card of cards) {
+    if (card.type === 'image_clip') {
+      excludedSet.add(card.id);
+      continue;
+    }
+    allowedCards.push(card);
+  }
+
+  const allowedLinks: CanvasLink[] = [];
+  const excludedLinkIds: string[] = [];
+
+  for (const link of links) {
+    if (excludedSet.has(link.fromCardId) || excludedSet.has(link.toCardId)) {
+      excludedLinkIds.push(link.id);
+      continue;
+    }
+    allowedLinks.push(link);
+  }
+
+  return {
+    cards: allowedCards,
+    links: allowedLinks,
+    excludedCardIds: Array.from(excludedSet),
+    excludedLinkIds,
+  };
 }
 
 function sanitizeBadgeTone(raw: unknown): 'blue' | 'emerald' | 'rose' | 'amber' | 'neutral' {
@@ -635,8 +682,18 @@ function buildFallbackDocumentFromMetadata(
  */
 export class FirebaseWorkspaceRepository implements WorkspaceRepository {
   readonly providerName = 'firebase' as const;
-  private readonly local = new LocalWorkspaceRepository();
+  private readonly local = new DexieWorkspaceRepository({
+    defaultSyncStatus: 'pending_sync',
+  });
   private readonly inFlightSaveByUser = new Map<string, Promise<void>>();
+
+  getLastMigrationResult(userId: string) {
+    return this.local.getLastMigrationResult(userId);
+  }
+
+  retryMigration(userId: string) {
+    return this.local.retryMigration(userId);
+  }
 
   async loadWorkspace(userId: string): Promise<WorkspaceSnapshot> {
     const localSnapshot = await this.local.loadWorkspace(userId);
@@ -864,13 +921,24 @@ export class FirebaseWorkspaceRepository implements WorkspaceRepository {
       // Build per-PDF canvases from local + remote canvas metadata + remote cards/links
       const mergedCanvasesByDocId: Record<string, DocumentCanvasState> = {};
 
-      // Start with local viewport/preferences metadata (cards/links will be populated from remote if remote has data)
+      // Start with local viewport/preferences metadata.
+      // Always preserve local-only `image_clip` cards (and links referencing them) because
+      // image clips are persisted strictly in local Dexie (`canvasCards` + `clipBlobs`) and
+      // intentionally never synced to Firestore.
       for (const [docId, localCanvas] of Object.entries(localSnapshot.matter.canvasesByDocId ?? {})) {
         if (!localCanvas) continue;
+        const localOnlyImageClips = localCanvas.cards.filter((c) => c.type === 'image_clip');
+        const localOnlyImageClipIds = new Set(localOnlyImageClips.map((c) => c.id));
+        const localOnlyClipLinks = localCanvas.links.filter(
+          (l) => localOnlyImageClipIds.has(l.fromCardId) || localOnlyImageClipIds.has(l.toCardId)
+        );
         mergedCanvasesByDocId[docId] = {
           ...localCanvas,
-          cards: remoteCards.length > 0 ? [] : localCanvas.cards,
-          links: remoteLinks.length > 0 || remoteCards.length > 0 ? [] : localCanvas.links,
+          cards: remoteCards.length > 0 ? [...localOnlyImageClips] : localCanvas.cards,
+          links:
+            remoteLinks.length > 0 || remoteCards.length > 0
+              ? [...localOnlyClipLinks]
+              : localCanvas.links,
         };
       }
 
@@ -996,6 +1064,11 @@ export class FirebaseWorkspaceRepository implements WorkspaceRepository {
 
     const user = auth?.currentUser;
     if (!db || !user || user.uid !== userId) {
+      return;
+    }
+
+    // If browser is offline, keep local Dexie save + pending_sync outbox without throwing network errors
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
       return;
     }
 
@@ -1133,8 +1206,10 @@ export class FirebaseWorkspaceRepository implements WorkspaceRepository {
       );
       const { cards: allRetainedCards, links: allRetainedLinks } =
         getAllRetainedCanvasCardsAndLinks(normalizedMatter);
-      const boundedCards = allRetainedCards.slice(0, 250);
-      const boundedLinks = allRetainedLinks.slice(0, 250);
+      const { cards: firestoreSafeCards, links: firestoreSafeLinks } =
+        filterCardsAndLinksForFirestore(allRetainedCards, allRetainedLinks);
+      const boundedCards = firestoreSafeCards.slice(0, 250);
+      const boundedLinks = firestoreSafeLinks.slice(0, 250);
 
       // Phase A: Delete removed links first (before removing any notes they reference)
       const activeCardIds = new Set(boundedCards.map((c) => sanitizeId(c.id, 'note-item')));
@@ -1518,7 +1593,11 @@ export class FirebaseWorkspaceRepository implements WorkspaceRepository {
           await item.run();
         }
       }
+
+      await this.local.markAllOutboxSynced(uid).catch(() => {});
     } catch (error) {
+      const errMsg = error instanceof Error ? error.message : String(error);
+      await this.local.markAllOutboxFailed(uid, errMsg).catch(() => {});
       handleFirestoreError(error, currentOp, currentPath);
     }
   }
@@ -1631,5 +1710,5 @@ export function createWorkspaceRepository(): WorkspaceRepository {
   const config = getFirebaseConfigSummary();
   return config.isConfigured
     ? new FirebaseWorkspaceRepository()
-    : new LocalWorkspaceRepository();
+    : new DexieWorkspaceRepository({ defaultSyncStatus: 'local_only' });
 }

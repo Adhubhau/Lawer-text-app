@@ -9,15 +9,7 @@ import {
   PdfTextEditOperation,
 } from '../types/pdfEditor';
 import { pdfEditStorage } from '../services/storage';
-import {
-  exportEditedPdf,
-  triggerPdfBlobDownload,
-} from '../services/pdf/pdfExportService';
-import {
-  detectScannedPagesInDocument,
-  OcrProgressUpdate,
-  runOcrOnPdfPage,
-} from '../services/pdf/pdfOcrService';
+import type { OcrProgressUpdate } from '../services/pdf/pdfOcrService';
 
 export interface EditFormattingDefaults {
   fontFamily: PdfEditFontFamily;
@@ -372,6 +364,7 @@ export function usePdfEditSession(
   const analyzeDocumentForScans = useCallback(async (pdfDoc: PDFDocumentProxy) => {
     const startKey = activeSessionKeyRef.current;
     try {
+      const { detectScannedPagesInDocument } = await import('../services/pdf/pdfOcrService');
       const detected = await detectScannedPagesInDocument(pdfDoc);
       if (!mountedRef.current || activeSessionKeyRef.current !== startKey) return;
       setScannedPages(detected);
@@ -391,6 +384,7 @@ export function usePdfEditSession(
       setOcrError(null);
       setOcrProgress({ stage: `Starting OCR on page ${pageNumber}...`, percent: 2 });
       try {
+        const { runOcrOnPdfPage } = await import('../services/pdf/pdfOcrService');
         const blocks = await runOcrOnPdfPage(pdfDoc, pageNumber, ocrLanguage, (upd) => {
           if (!mountedRef.current || activeSessionKeyRef.current !== startKey) return;
           setOcrProgress(upd);
@@ -454,6 +448,7 @@ export function usePdfEditSession(
 
       try {
         const current = sessionRef.current;
+        const { exportEditedPdf } = await import('../services/pdf/pdfExportService');
         const result = await exportEditedPdf(originalPdfBlob, filename, current.edits, {
           onProgress: (percent, message) => {
             if (mountedRef.current && activeSessionKeyRef.current === startKey) {
@@ -532,6 +527,9 @@ export function usePdfEditSession(
 
       try {
         const current = sessionRef.current;
+        const { exportEditedPdf, triggerPdfBlobDownload } = await import(
+          '../services/pdf/pdfExportService'
+        );
         const result = await exportEditedPdf(originalPdfBlob, filename, current.edits, {
           onProgress: (percent, message) => {
             if (mountedRef.current && activeSessionKeyRef.current === startKey) {

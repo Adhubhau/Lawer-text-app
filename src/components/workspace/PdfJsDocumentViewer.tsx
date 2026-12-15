@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { PDFDocumentProxy, RenderTask } from 'pdfjs-dist';
 import {
   AnnotationColor,
@@ -6,7 +6,10 @@ import {
   DocumentPage,
   FreehandStroke,
   PdfHighlightRect,
+  PdfInkSettings,
+  PdfStrokePoint,
   PdfTool,
+  StrokeCoordSpace,
   TextSpanAnnotation,
 } from '../../types/workspace';
 import {
@@ -15,12 +18,19 @@ import {
   loadPdfDocumentFromBlob,
   TextLayer,
 } from '../../services/pdf/pdfjsRuntime';
+import { evaluateVerticalPinchGesture } from '../../services/pdf/pdfCollapseService';
+import { DEFAULT_PDF_INK_SETTINGS } from '../../services/pdf/pdfInkEngine';
+import { mapClientSelectionToNormalizedRect } from '../../services/pdf/pdfRegionClipService';
 import {
   OcrRecognizedBlock,
   PdfTextEditOperation,
 } from '../../types/pdfEditor';
-import { PdfEditSubTool } from './PdfEditToolbar';
-import { PdfPageEditLayer } from './PdfPageEditLayer';
+import type { PdfEditSubTool } from './PdfEditToolbar';
+import { PdfPageInkLayer } from './PdfPageInkLayer';
+
+const LazyPdfPageEditLayer = lazy(() =>
+  import('./PdfPageEditLayer').then((m) => ({ default: m.PdfPageEditLayer }))
+);
 
 export interface PdfSelectionPayload {
   pageNumber: number;
@@ -47,6 +57,7 @@ interface PdfJsDocumentViewerProps {
   zoomPercent: number;
   fitToWidth: boolean;
   activeTool: PdfTool;
+  inkSettings?: PdfInkSettings;
   editMode: boolean;
   editSubTool: PdfEditSubTool;
   edits: PdfTextEditOperation[];
@@ -59,11 +70,14 @@ interface PdfJsDocumentViewerProps {
   strokes: FreehandStroke[];
   scrollRequest: PdfScrollRequest | null;
   focusedPageNumber: number | null;
+  isClippingRegion?: boolean;
   onDocumentLoaded: (numPages: number) => void;
   onPdfDocReady?: (doc: PDFDocumentProxy | null) => void;
   onVisiblePageChange: (pageNumber: number) => void;
   onComputedFitZoom?: (percent: number) => void;
   onTextSelected: (selection: PdfSelectionPayload) => void;
+  onCreateRegionClip?: (params: { pageNumber: number; normalizedRect: PdfHighlightRect }) => Promise<void> | void;
+  onRequestCollapse?: () => void;
   onSelectEdit: (editId: string | null) => void;
   onUpdateEdit: (
     editId: string,
@@ -74,7 +88,18 @@ interface PdfJsDocumentViewerProps {
   onClickOcrBlock: (block: OcrRecognizedBlock, sampledBackgroundHex?: string) => void;
   onTogglePageBookmark: (pageNumber: number) => void;
   onClearPageAnnotations: (pageNumber: number) => void;
-  onAddStroke: (pageNumber: number, points: Array<{ x: number; y: number }>) => void;
+  onAddStroke: (
+    pageNumber: number,
+    points: PdfStrokePoint[],
+    options?: {
+      color?: string;
+      width?: number;
+      opacity?: number;
+      tool?: 'pen' | 'highlighter';
+      coordSpace?: StrokeCoordSpace;
+    }
+  ) => void;
+  onDeleteStrokes?: (pageNumber: number, strokeIds: string[]) => void;
   onClearStrokes: (pageNumber: number) => void;
   onFocusCard: (cardId: string) => void;
   onSwitchToAnnotatedView: () => void;
@@ -156,6 +181,7 @@ interface PdfPageCanvasCardProps {
   estimatedAspectRatio: number;
   estimatedBaseWidth: number;
   activeTool: PdfTool;
+  inkSettings: PdfInkSettings;
   editMode: boolean;
   editSubTool: PdfEditSubTool;
   pageEdits: PdfTextEditOperation[];
@@ -168,8 +194,10 @@ interface PdfPageCanvasCardProps {
   pageStrokes: FreehandStroke[];
   isFocused: boolean;
   shouldRender: boolean;
+  isClippingRegion: boolean;
   onRegisterElement: (pageNumber: number, el: HTMLDivElement | null) => void;
   onTextSelected: (selection: PdfSelectionPayload) => void;
+  onCreateRegionClip?: (params: { pageNumber: number; normalizedRect: PdfHighlightRect }) => Promise<void> | void;
   onSelectEdit: (editId: string | null) => void;
   onUpdateEdit: (
     editId: string,
@@ -180,7 +208,18 @@ interface PdfPageCanvasCardProps {
   onClickOcrBlock: (block: OcrRecognizedBlock, sampledBackgroundHex?: string) => void;
   onTogglePageBookmark: (pageNumber: number) => void;
   onClearPageAnnotations: (pageNumber: number) => void;
-  onAddStroke: (pageNumber: number, points: Array<{ x: number; y: number }>) => void;
+  onAddStroke: (
+    pageNumber: number,
+    points: PdfStrokePoint[],
+    options?: {
+      color?: string;
+      width?: number;
+      opacity?: number;
+      tool?: 'pen' | 'highlighter';
+      coordSpace?: StrokeCoordSpace;
+    }
+  ) => void;
+  onDeleteStrokes?: (pageNumber: number, strokeIds: string[]) => void;
   onClearStrokes: (pageNumber: number) => void;
   onFocusCard: (cardId: string) => void;
 }
@@ -194,6 +233,7 @@ const PdfPageCanvasCard: React.FC<PdfPageCanvasCardProps> = React.memo(
     estimatedAspectRatio,
     estimatedBaseWidth,
     activeTool,
+    inkSettings,
     editMode,
     editSubTool,
     pageEdits,
@@ -206,8 +246,10 @@ const PdfPageCanvasCard: React.FC<PdfPageCanvasCardProps> = React.memo(
     pageStrokes,
     isFocused,
     shouldRender,
+    isClippingRegion,
     onRegisterElement,
     onTextSelected,
+    onCreateRegionClip,
     onSelectEdit,
     onUpdateEdit,
     onClickAddTextAt,
@@ -215,6 +257,7 @@ const PdfPageCanvasCard: React.FC<PdfPageCanvasCardProps> = React.memo(
     onTogglePageBookmark,
     onClearPageAnnotations,
     onAddStroke,
+    onDeleteStrokes,
     onClearStrokes,
     onFocusCard,
   }) => {
@@ -238,8 +281,20 @@ const PdfPageCanvasCard: React.FC<PdfPageCanvasCardProps> = React.memo(
     const [pageError, setPageError] = useState<string | null>(null);
     const [retryNonce, setRetryNonce] = useState<number>(0);
 
-    const [isDrawing, setIsDrawing] = useState(false);
-    const [currentStroke, setCurrentStroke] = useState<Array<{ x: number; y: number }>>([]);
+    // Region Clipping drag state (isolated per page, cleared when tool leaves 'clip')
+    const clipStartRef = useRef<{ x: number; y: number } | null>(null);
+    const clipPointerIdRef = useRef<number | null>(null);
+    const [clipDraftRect, setClipDraftRect] = useState<PdfHighlightRect | null>(null);
+    const [isDraggingClip, setIsDraggingClip] = useState(false);
+
+    useEffect(() => {
+      if (activeTool !== 'clip' || editMode) {
+        clipStartRef.current = null;
+        clipPointerIdRef.current = null;
+        setClipDraftRect(null);
+        setIsDraggingClip(false);
+      }
+    }, [activeTool, editMode]);
 
     const setCardRef = useCallback(
       (el: HTMLDivElement | null) => {
@@ -554,32 +609,84 @@ const PdfPageCanvasCard: React.FC<PdfPageCanvasCardProps> = React.memo(
       [onClickOcrBlock]
     );
 
-    const handleDrawPointerDown = (e: React.PointerEvent<SVGSVGElement>) => {
-      if (activeTool !== 'draw') return;
-      const rect = e.currentTarget.getBoundingClientRect();
-      const x = ((e.clientX - rect.left) / rect.width) * 1000;
-      const y = ((e.clientY - rect.top) / rect.height) * 1000;
-      setIsDrawing(true);
-      setCurrentStroke([{ x, y }]);
-      e.currentTarget.setPointerCapture(e.pointerId);
-    };
-
-    const handleDrawPointerMove = (e: React.PointerEvent<SVGSVGElement>) => {
-      if (!isDrawing || activeTool !== 'draw') return;
-      const rect = e.currentTarget.getBoundingClientRect();
-      const x = ((e.clientX - rect.left) / rect.width) * 1000;
-      const y = ((e.clientY - rect.top) / rect.height) * 1000;
-      setCurrentStroke((prev) => [...prev, { x, y }]);
-    };
-
-    const handleDrawPointerUp = () => {
-      if (!isDrawing) return;
-      setIsDrawing(false);
-      if (currentStroke.length > 1) {
-        onAddStroke(pageNumber, currentStroke);
+    const handleClipPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+      if (editMode || activeTool !== 'clip') return;
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      const surface = pageSurfaceRef.current;
+      if (!surface) return;
+      e.preventDefault();
+      e.stopPropagation();
+      clipPointerIdRef.current = e.pointerId;
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        // ignore synthetic events
       }
-      setCurrentStroke([]);
+      clipStartRef.current = { x: e.clientX, y: e.clientY };
+      setIsDraggingClip(true);
+      setClipDraftRect(
+        mapClientSelectionToNormalizedRect(
+          { x: e.clientX, y: e.clientY },
+          { x: e.clientX, y: e.clientY },
+          surface.getBoundingClientRect()
+        )
+      );
     };
+
+    const handleClipPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+      if (!isDraggingClip || clipPointerIdRef.current !== e.pointerId || !clipStartRef.current) {
+        return;
+      }
+      const surface = pageSurfaceRef.current;
+      if (!surface) return;
+      e.preventDefault();
+      setClipDraftRect(
+        mapClientSelectionToNormalizedRect(
+          clipStartRef.current,
+          { x: e.clientX, y: e.clientY },
+          surface.getBoundingClientRect()
+        )
+      );
+    };
+
+    const handleClipPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+      if (!isDraggingClip || clipPointerIdRef.current !== e.pointerId) return;
+      clipPointerIdRef.current = null;
+      setIsDraggingClip(false);
+      try {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      } catch {
+        // ignore
+      }
+      const surface = pageSurfaceRef.current;
+      if (surface && clipStartRef.current) {
+        const finalRect = mapClientSelectionToNormalizedRect(
+          clipStartRef.current,
+          { x: e.clientX, y: e.clientY },
+          surface.getBoundingClientRect()
+        );
+        if (finalRect.width < 0.015 || finalRect.height < 0.015) {
+          setClipDraftRect(null);
+        } else {
+          setClipDraftRect(finalRect);
+        }
+      }
+      clipStartRef.current = null;
+    };
+
+    const handleConfirmRegionClip = async () => {
+      if (!clipDraftRect || !onCreateRegionClip) return;
+      const targetRect = clipDraftRect;
+      await onCreateRegionClip({ pageNumber, normalizedRect: targetRect });
+      setClipDraftRect(null);
+    };
+
+    const handleEraseStrokesOnPage = useCallback(
+      (pg: number, strokeIds: string[]) => {
+        onDeleteStrokes?.(pg, strokeIds);
+      },
+      [onDeleteStrokes]
+    );
 
     // Collect visual overlay annotations & bookmarks for this page
     const pageAnnotations = useMemo(() => {
@@ -709,7 +816,9 @@ const PdfPageCanvasCard: React.FC<PdfPageCanvasCardProps> = React.memo(
             height: `${pageDimensions.height}px`,
           }}
           className={`relative bg-white border border-outline-variant rounded-sm shadow-[0_2px_10px_rgba(0,32,70,0.08)] overflow-hidden ${
-            activeTool === 'draw' ? 'select-none' : ''
+            activeTool === 'draw' || activeTool === 'eraser' || activeTool === 'clip'
+              ? 'select-none'
+              : ''
           }`}
         >
           {/* 1. PDF.js Canvas Layer (unique dedicated canvas per page) */}
@@ -776,69 +885,122 @@ const PdfPageCanvasCard: React.FC<PdfPageCanvasCardProps> = React.memo(
             onMouseUp={handleTextMouseUp}
             onTouchEnd={handleTextTouchEnd}
             className={`pdfjs-text-layer z-[3] ${
-              (!editMode && activeTool === 'draw') || (editMode && editSubTool === 'add_text')
+              (!editMode &&
+                (activeTool === 'draw' || activeTool === 'eraser' || activeTool === 'clip')) ||
+              (editMode && editSubTool === 'add_text')
                 ? 'pointer-events-none'
                 : 'pointer-events-auto'
             }`}
           />
 
-          {/* 4. Freehand Ink Drawing SVG Layer */}
-          {((!editMode && activeTool === 'draw') || pageStrokes.length > 0) && (
-            <svg
-              viewBox="0 0 1000 1000"
-              preserveAspectRatio="none"
-              onPointerDown={handleDrawPointerDown}
-              onPointerMove={handleDrawPointerMove}
-              onPointerUp={handleDrawPointerUp}
-              onPointerCancel={handleDrawPointerUp}
-              className={`absolute inset-0 w-full h-full z-[4] ${
-                !editMode && activeTool === 'draw'
-                  ? 'cursor-crosshair pointer-events-auto touch-none'
-                  : 'pointer-events-none'
-              }`}
-            >
-              {pageStrokes.map((stroke) => (
-                <polyline
-                  key={stroke.id}
-                  fill="none"
-                  stroke={stroke.color}
-                  strokeWidth="3.5"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  points={stroke.points.map((pt) => `${pt.x},${pt.y}`).join(' ')}
-                />
-              ))}
-              {currentStroke.length > 1 && (
-                <polyline
-                  fill="none"
-                  stroke="#2563EB"
-                  strokeWidth="3.5"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  points={currentStroke.map((pt) => `${pt.x},${pt.y}`).join(' ')}
-                />
-              )}
-            </svg>
-          )}
-
-          {/* 5. Interactive PDF Text Editing & OCR Layer */}
-          {!previewOriginalOnly && (
-            <PdfPageEditLayer
+          {/* 4. Upgraded Imperative Stylus & Ink Canvas Layer (legacy svg_1000 + Phase 2 normalized_01) */}
+          {((!editMode && (activeTool === 'draw' || activeTool === 'eraser')) ||
+            pageStrokes.length > 0) && (
+            <PdfPageInkLayer
               pageNumber={pageNumber}
-              pageWidthCss={pageDimensions.width}
-              pageHeightCss={pageDimensions.height}
-              scale={scale}
-              editMode={editMode}
-              editSubTool={editSubTool}
-              pageEdits={pageEdits}
-              ocrBlocks={ocrBlocks}
-              selectedEditId={selectedEditId}
-              onSelectEdit={onSelectEdit}
-              onUpdateEdit={onUpdateEdit}
-              onClickAddTextAt={onClickAddTextAt}
-              onClickOcrBlock={handleOcrBlockClick}
+              width={pageDimensions.width}
+              height={pageDimensions.height}
+              strokes={pageStrokes}
+              interactiveMode={
+                editMode
+                  ? 'none'
+                  : activeTool === 'eraser'
+                  ? 'eraser'
+                  : activeTool === 'draw'
+                  ? inkSettings.tool === 'eraser'
+                    ? 'eraser'
+                    : 'draw'
+                  : 'none'
+              }
+              inkSettings={inkSettings}
+              onCommitStroke={onAddStroke}
+              onEraseStrokes={handleEraseStrokesOnPage}
             />
           )}
+
+          {/* 4b. PDF Region Clipping Overlay (only active when !editMode && activeTool === 'clip') */}
+          {!editMode && activeTool === 'clip' && (
+            <div
+              onPointerDown={handleClipPointerDown}
+              onPointerMove={handleClipPointerMove}
+              onPointerUp={handleClipPointerUp}
+              onPointerCancel={handleClipPointerUp}
+              style={{ touchAction: 'none' }}
+              className="absolute inset-0 z-[5] cursor-crosshair"
+              aria-label={`Region clip selection overlay for page ${pageNumber}`}
+            >
+              {clipDraftRect && (
+                <>
+                  <div
+                    style={{
+                      left: `${clipDraftRect.x * 100}%`,
+                      top: `${clipDraftRect.y * 100}%`,
+                      width: `${clipDraftRect.width * 100}%`,
+                      height: `${clipDraftRect.height * 100}%`,
+                    }}
+                    className="absolute border-2 border-dashed border-accent-blue bg-accent-blue/15 rounded-[2px] pointer-events-none shadow-xs"
+                  />
+                  {!isDraggingClip && (
+                    <div
+                      onPointerDown={(e) => e.stopPropagation()}
+                      style={{
+                        left: `${Math.min(72, Math.max(2, clipDraftRect.x * 100))}%`,
+                        top: `${
+                          clipDraftRect.y + clipDraftRect.height < 0.84
+                            ? (clipDraftRect.y + clipDraftRect.height) * 100 + 1.5
+                            : Math.max(2, clipDraftRect.y * 100 - 11)
+                        }%`,
+                      }}
+                      className="absolute z-[6] flex items-center gap-1.5 bg-surface-container-lowest border border-outline-variant rounded-md px-2 py-1 shadow-md"
+                    >
+                      <button
+                        type="button"
+                        disabled={isClippingRegion}
+                        onClick={() => void handleConfirmRegionClip()}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-primary text-on-primary font-label text-[11px] font-semibold hover:bg-primary/90 disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                      >
+                        <span className="material-symbols-outlined text-[14px]">
+                          {isClippingRegion ? 'progress_activity' : 'crop'}
+                        </span>
+                        {isClippingRegion ? 'Clipping...' : 'Create Excerpt'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setClipDraftRect(null)}
+                        title="Cancel clip selection"
+                        aria-label="Cancel clip selection"
+                        className="p-1 rounded text-on-surface-variant hover:text-error cursor-pointer"
+                      >
+                        <span className="material-symbols-outlined text-[14px]">close</span>
+                      </button>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          )}
+
+          {/* 5. Interactive PDF Text Editing & OCR Layer (lazy-loaded only when editing or edits/OCR exist) */}
+          {!previewOriginalOnly &&
+            (editMode || pageEdits.length > 0 || ocrBlocks.length > 0) && (
+              <Suspense fallback={null}>
+                <LazyPdfPageEditLayer
+                  pageNumber={pageNumber}
+                  pageWidthCss={pageDimensions.width}
+                  pageHeightCss={pageDimensions.height}
+                  scale={scale}
+                  editMode={editMode}
+                  editSubTool={editSubTool}
+                  pageEdits={pageEdits}
+                  ocrBlocks={ocrBlocks}
+                  selectedEditId={selectedEditId}
+                  onSelectEdit={onSelectEdit}
+                  onUpdateEdit={onUpdateEdit}
+                  onClickAddTextAt={onClickAddTextAt}
+                  onClickOcrBlock={handleOcrBlockClick}
+                />
+              </Suspense>
+            )}
 
           {/* Loading placeholder overlay */}
           {renderStatus !== 'rendered' && renderStatus !== 'error' && (
@@ -901,6 +1063,7 @@ export const PdfJsDocumentViewer: React.FC<PdfJsDocumentViewerProps> = ({
   zoomPercent,
   fitToWidth,
   activeTool,
+  inkSettings = DEFAULT_PDF_INK_SETTINGS,
   editMode,
   editSubTool,
   edits,
@@ -913,11 +1076,14 @@ export const PdfJsDocumentViewer: React.FC<PdfJsDocumentViewerProps> = ({
   strokes,
   scrollRequest,
   focusedPageNumber,
+  isClippingRegion = false,
   onDocumentLoaded,
   onPdfDocReady,
   onVisiblePageChange,
   onComputedFitZoom,
   onTextSelected,
+  onCreateRegionClip,
+  onRequestCollapse,
   onSelectEdit,
   onUpdateEdit,
   onClickAddTextAt,
@@ -925,6 +1091,7 @@ export const PdfJsDocumentViewer: React.FC<PdfJsDocumentViewerProps> = ({
   onTogglePageBookmark,
   onClearPageAnnotations,
   onAddStroke,
+  onDeleteStrokes,
   onClearStrokes,
   onFocusCard,
   onSwitchToAnnotatedView,
@@ -932,6 +1099,7 @@ export const PdfJsDocumentViewer: React.FC<PdfJsDocumentViewerProps> = ({
   reattachingPdf = false,
 }) => {
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const pinchStartDistanceYRef = useRef<number | null>(null);
   const pageElementsRef = useRef<Map<number, HTMLDivElement>>(new Map());
   const observerRef = useRef<IntersectionObserver | null>(null);
   const lastReportedPageRef = useRef<number>(1);
@@ -1343,6 +1511,32 @@ export const PdfJsDocumentViewer: React.FC<PdfJsDocumentViewerProps> = ({
       {/* Scrollable PDF.js Canvas Viewport */}
       <div
         ref={scrollContainerRef}
+        onTouchStart={(e) => {
+          if (e.touches.length === 2) {
+            pinchStartDistanceYRef.current = Math.abs(
+              e.touches[0].clientY - e.touches[1].clientY
+            );
+          } else {
+            pinchStartDistanceYRef.current = null;
+          }
+        }}
+        onTouchMove={(e) => {
+          if (e.touches.length === 2 && pinchStartDistanceYRef.current !== null && onRequestCollapse) {
+            const currentDistY = Math.abs(e.touches[0].clientY - e.touches[1].clientY);
+            const gesture = evaluateVerticalPinchGesture({
+              startDistanceY: pinchStartDistanceYRef.current,
+              currentDistanceY: currentDistY,
+              isCollapsed: false,
+            });
+            if (gesture === 'collapse') {
+              pinchStartDistanceYRef.current = null;
+              onRequestCollapse();
+            }
+          }
+        }}
+        onTouchEnd={() => {
+          pinchStartDistanceYRef.current = null;
+        }}
         className="flex-1 overflow-auto p-gutter-md sm:p-gutter-lg bg-surface-container-low"
       >
         {loadState === 'loading' && (
@@ -1419,6 +1613,7 @@ export const PdfJsDocumentViewer: React.FC<PdfJsDocumentViewerProps> = ({
                 estimatedAspectRatio={estimatedAspectRatio}
                 estimatedBaseWidth={basePageSize.width}
                 activeTool={activeTool}
+                inkSettings={inkSettings}
                 editMode={editMode}
                 editSubTool={editSubTool}
                 pageEdits={editsByPage.get(pageNumber) ?? EMPTY_EDITS}
@@ -1431,8 +1626,10 @@ export const PdfJsDocumentViewer: React.FC<PdfJsDocumentViewerProps> = ({
                 pageStrokes={strokesByPage.get(pageNumber) ?? EMPTY_STROKES}
                 isFocused={focusedPageNumber === pageNumber}
                 shouldRender={renderedPages.has(pageNumber)}
+                isClippingRegion={isClippingRegion}
                 onRegisterElement={registerPageElement}
                 onTextSelected={onTextSelected}
+                onCreateRegionClip={onCreateRegionClip}
                 onSelectEdit={onSelectEdit}
                 onUpdateEdit={onUpdateEdit}
                 onClickAddTextAt={onClickAddTextAt}
@@ -1440,6 +1637,7 @@ export const PdfJsDocumentViewer: React.FC<PdfJsDocumentViewerProps> = ({
                 onTogglePageBookmark={onTogglePageBookmark}
                 onClearPageAnnotations={onClearPageAnnotations}
                 onAddStroke={onAddStroke}
+                onDeleteStrokes={onDeleteStrokes}
                 onClearStrokes={onClearStrokes}
                 onFocusCard={onFocusCard}
               />

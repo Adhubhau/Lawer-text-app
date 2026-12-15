@@ -1,13 +1,17 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { PDFDocumentProxy } from 'pdfjs-dist';
 import {
   AnnotationColor,
   AnnotationStyle,
+  DocumentCanvasState,
   DocumentPage,
   DocumentParagraph,
   LegalDocument,
   PdfHighlightRect,
+  PdfInkSettings,
+  PdfStrokePoint,
   PdfTool,
+  StrokeCoordSpace,
   TextSpanAnnotation,
 } from '../../types/workspace';
 import {
@@ -17,17 +21,32 @@ import {
 import { useGoogleDrive } from '../../context/GoogleDriveContext';
 import { usePdfEditSession } from '../../hooks/usePdfEditSession';
 import { DriveTransferProgress } from '../../services/drive';
-import { triggerPdfBlobDownload } from '../../services/pdf/pdfExportService';
+import { evaluateVerticalPinchGesture } from '../../services/pdf/pdfCollapseService';
+import {
+  DEFAULT_PDF_INK_SETTINGS,
+  INK_COLOR_SWATCHES,
+  INK_WIDTH_OPTIONS,
+} from '../../services/pdf/pdfInkEngine';
 import { extractPdfDocumentSummary } from '../../services/pdf/pdfjsRuntime';
+import {
+  capturePdfRegionClip,
+  saveRegionClipBlob,
+} from '../../services/pdf/pdfRegionClipService';
 import { formatBytes, isLocalIndexedDbPath, pdfStorageProvider } from '../../services/storage';
 import { DocumentTabs } from '../ui/DocumentTabs';
 import { IconButton } from '../ui/IconButton';
-import { PdfEditSubTool, PdfEditToolbar } from './PdfEditToolbar';
+import { PdfCollapseView } from './PdfCollapseView';
+import type { PdfEditSubTool } from './PdfEditToolbar';
 import {
   PdfJsDocumentViewer,
   PdfScrollRequest,
   PdfSelectionPayload,
 } from './PdfJsDocumentViewer';
+import { PdfThumbnailsDrawer } from './PdfThumbnailsDrawer';
+
+const LazyPdfEditToolbar = lazy(() =>
+  import('./PdfEditToolbar').then((m) => ({ default: m.PdfEditToolbar }))
+);
 
 interface PdfReaderPanelProps {
   userId: string | null;
@@ -36,6 +55,7 @@ interface PdfReaderPanelProps {
   documents: LegalDocument[];
   closedDocuments?: LegalDocument[];
   activeDocId: string;
+  activeCanvas?: DocumentCanvasState | null;
   activeTool: PdfTool;
   activeColor: AnnotationColor;
   focusedParagraphId: string | null;
@@ -100,12 +120,30 @@ interface PdfReaderPanelProps {
     quote: string;
     citation: string;
   }) => void;
+  onAddImageClipCard?: (params: {
+    docId: string;
+    pageNumber: number;
+    clipBlobId: string;
+    clipRect: PdfHighlightRect;
+    imageWidth: number;
+    imageHeight: number;
+    citation?: string;
+    caption?: string;
+  }) => void;
   onFocusCard: (cardId: string) => void;
   onAddStroke: (
     docId: string,
     pageNumber: number,
-    points: Array<{ x: number; y: number }>
+    points: PdfStrokePoint[],
+    options?: {
+      color?: string;
+      width?: number;
+      opacity?: number;
+      tool?: 'pen' | 'highlighter';
+      coordSpace?: StrokeCoordSpace;
+    }
   ) => void;
+  onDeleteStrokes?: (docId: string, pageNumber: number, strokeIds: string[]) => void;
   onClearStrokes: (docId: string, pageNumber: number) => void;
 }
 
@@ -232,6 +270,7 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
   documents,
   closedDocuments = [],
   activeDocId,
+  activeCanvas = null,
   activeTool,
   activeColor,
   focusedParagraphId,
@@ -252,8 +291,10 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
   onClearParagraphAnnotations,
   onToggleBookmark,
   onLinkExcerptToCanvas,
+  onAddImageClipCard,
   onFocusCard,
   onAddStroke,
+  onDeleteStrokes,
   onClearStrokes,
 }) => {
   const activeDoc = useMemo(
@@ -282,6 +323,22 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
   const [previewOriginalOnly, setPreviewOriginalOnly] = useState(false);
   const [confirmDeleteSelection, setConfirmDeleteSelection] = useState(false);
   const [confirmDeleteEditId, setConfirmDeleteEditId] = useState<string | null>(null);
+
+  // Phase 2 states: Region Clipping, Collapse/Focus Compare View, Thumbnails/Outline Drawer, Stylus/Ink Settings
+  const [pdfDocProxy, setPdfDocProxy] = useState<PDFDocumentProxy | null>(null);
+  const [thumbnailsOpen, setThumbnailsOpen] = useState(false);
+  const [isCollapsedView, setIsCollapsedView] = useState(false);
+  const [isClippingRegion, setIsClippingRegion] = useState(false);
+  const [clipStatusNotice, setClipStatusNotice] = useState<string | null>(null);
+  const [inkSettings, setInkSettings] = useState<PdfInkSettings>(() => ({
+    ...DEFAULT_PDF_INK_SETTINGS,
+  }));
+  const collapsePinchStartYRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    setIsCollapsedView(false);
+    setClipStatusNotice(null);
+  }, [activeDocId]);
 
   const googleDrive = useGoogleDrive();
 
@@ -721,6 +778,7 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
         },
       });
       if (activeUserIdRef.current !== targetUid) return;
+      const { triggerPdfBlobDownload } = await import('../../services/pdf/pdfExportService');
       triggerPdfBlobDownload(blob, downloadName);
       if (isSameDocActive()) {
         setDriveStatusNotice(`Downloaded ${downloadName} from Google Drive.`);
@@ -805,6 +863,7 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
   const handlePdfDocReady = useCallback(
     (doc: PDFDocumentProxy | null) => {
       pdfDocProxyRef.current = doc;
+      setPdfDocProxy(doc);
       if (doc) {
         void pdfEdit.analyzeDocumentForScans(doc);
       }
@@ -833,12 +892,31 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
   );
 
   const handleAddPdfStroke = useCallback(
-    (pageNumber: number, points: Array<{ x: number; y: number }>) => {
+    (
+      pageNumber: number,
+      points: PdfStrokePoint[],
+      options?: {
+        color?: string;
+        width?: number;
+        opacity?: number;
+        tool?: 'pen' | 'highlighter';
+        coordSpace?: StrokeCoordSpace;
+      }
+    ) => {
       const doc = activeDocRef.current;
       if (!doc) return;
-      onAddStroke(doc.id, pageNumber, points);
+      onAddStroke(doc.id, pageNumber, points, options);
     },
     [onAddStroke]
+  );
+
+  const handleDeletePdfStrokes = useCallback(
+    (pageNumber: number, strokeIds: string[]) => {
+      const doc = activeDocRef.current;
+      if (!doc || strokeIds.length === 0) return;
+      onDeleteStrokes?.(doc.id, pageNumber, strokeIds);
+    },
+    [onDeleteStrokes]
   );
 
   const handleClearPdfStrokes = useCallback(
@@ -848,6 +926,66 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
       onClearStrokes(doc.id, pageNumber);
     },
     [onClearStrokes]
+  );
+
+  const handleCreateRegionClip = useCallback(
+    async ({
+      pageNumber,
+      normalizedRect,
+    }: {
+      pageNumber: number;
+      normalizedRect: PdfHighlightRect;
+    }) => {
+      const doc = activeDocRef.current;
+      const pdfDoc = pdfDocProxyRef.current;
+      const owner = activeUserIdRef.current || 'guest';
+      if (!doc || !pdfDoc || !onAddImageClipCard) return;
+
+      setIsClippingRegion(true);
+      setClipStatusNotice(null);
+      try {
+        const captured = await capturePdfRegionClip({
+          pdfDoc,
+          pageNumber,
+          normalizedRect,
+        });
+        const clipBlobId = `clip-${doc.id}-p${pageNumber}-${Date.now()}-${Math.random()
+          .toString(36)
+          .slice(2, 6)}`;
+        await saveRegionClipBlob({
+          id: clipBlobId,
+          ownerId: owner,
+          projectId,
+          docId: doc.id,
+          pageNumber,
+          mimeType: 'image/png',
+          width: captured.width,
+          height: captured.height,
+          sizeBytes: captured.sizeBytes,
+          clipRect: captured.normalizedRect,
+          blob: captured.blob,
+          createdAt: new Date().toISOString(),
+        });
+
+        onAddImageClipCard({
+          docId: doc.id,
+          pageNumber,
+          clipBlobId,
+          clipRect: captured.normalizedRect,
+          imageWidth: captured.width,
+          imageHeight: captured.height,
+          citation: `${doc.filename.replace(/\.pdf$/i, '').replace(/_/g, ' ')} • p. ${pageNumber}`,
+        });
+        setClipStatusNotice(`Region clip from page ${pageNumber} added to this PDF's canvas.`);
+      } catch (err) {
+        setClipStatusNotice(
+          err instanceof Error ? err.message : 'Unable to capture selected PDF region.'
+        );
+      } finally {
+        setIsClippingRegion(false);
+      }
+    },
+    [onAddImageClipCard, projectId]
   );
 
   const handleSwitchToAnnotatedView = useCallback(() => {
@@ -1528,7 +1666,9 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
               { id: 'highlight', icon: 'ink_highlighter', label: 'Highlight text' },
               { id: 'underline', icon: 'format_underlined', label: 'Underline text' },
               { id: 'strikeout', icon: 'strikethrough_s', label: 'Strikeout text' },
-              { id: 'draw', icon: 'draw', label: 'Freehand draw' },
+              { id: 'clip', icon: 'crop', label: 'Clip PDF region to Research Canvas' },
+              { id: 'draw', icon: 'draw', label: 'Stylus & Ink draw' },
+              { id: 'eraser', icon: 'ink_eraser', label: 'Erase ink strokes' },
             ] as Array<{ id: PdfTool; icon: string; label: string }>
           ).map((tool) => (
             <IconButton
@@ -1538,7 +1678,17 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
               active={activeTool === tool.id}
               aria-label={tool.label}
               title={tool.label}
-              onClick={() => onChangeTool(tool.id)}
+              onClick={() => {
+                if (tool.id === 'draw' && inkSettings.tool === 'eraser') {
+                  setInkSettings((prev) => ({ ...prev, tool: 'pen' }));
+                } else if (tool.id === 'eraser') {
+                  setInkSettings((prev) => ({ ...prev, tool: 'eraser' }));
+                }
+                if (isCollapsedView && (tool.id === 'clip' || tool.id === 'draw' || tool.id === 'eraser')) {
+                  setIsCollapsedView(false);
+                }
+                onChangeTool(tool.id);
+              }}
             />
           ))}
 
@@ -1617,6 +1767,38 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
             title="Search in PDF"
             onClick={() => setSearchOpen((prev) => !prev)}
           />
+
+          {isPdfCanvasMode && (
+            <IconButton
+              icon="dock_to_left"
+              size="sm"
+              active={thumbnailsOpen}
+              aria-label="Toggle pages and outline drawer"
+              title={thumbnailsOpen ? 'Hide Pages & Outline drawer' : 'Show Pages & Outline drawer'}
+              onClick={() => setThumbnailsOpen((prev) => !prev)}
+            />
+          )}
+
+          <button
+            type="button"
+            onClick={() => setIsCollapsedView((prev) => !prev)}
+            aria-pressed={isCollapsedView}
+            title={
+              isCollapsedView
+                ? 'Expand back to full PDF view'
+                : 'Collapse PDF into Focus Compare View (highlights, excerpts, bookmarks, search)'
+            }
+            className={`inline-flex items-center gap-1 px-2 py-1 rounded border font-label text-label-sm cursor-pointer whitespace-nowrap transition-colors ${
+              isCollapsedView
+                ? 'bg-primary border-primary text-on-primary'
+                : 'bg-surface-container-low border-outline-variant text-on-surface-variant hover:text-primary'
+            }`}
+          >
+            <span className="material-symbols-outlined text-[15px]" aria-hidden="true">
+              {isCollapsedView ? 'unfold_more' : 'unfold_less'}
+            </span>
+            <span className="hidden sm:inline">{isCollapsedView ? 'Expand' : 'Collapse'}</span>
+          </button>
 
           {(localPdfState === 'loading' || localPdfState === 'downloading_drive') && (
             <span className="ml-1 inline-flex items-center gap-1 px-2 py-1 rounded bg-accent-blue-soft/80 border border-accent-blue/30 font-label text-label-sm text-accent-blue whitespace-nowrap">
@@ -1823,56 +2005,222 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
         </div>
       </div>
 
-      {/* PDF Text Editing & Formatting Toolbar (visible in Edit Mode) */}
+      {/* Phase 2D: Compact Stylus & Ink Controls Strip (only when Draw or Eraser is active and not in Edit Mode) */}
+      {!editMode && (activeTool === 'draw' || activeTool === 'eraser') && (
+        <div
+          aria-label="Stylus and ink controls"
+          className="bg-surface-container-low/80 border-b border-outline-variant/60 px-gutter-md py-1.5 flex flex-wrap items-center justify-between gap-2 shrink-0"
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="inline-flex items-center rounded border border-outline-variant/70 bg-surface-container-lowest p-0.5">
+              {(
+                [
+                  { id: 'pen', label: 'Pen', icon: 'edit' },
+                  { id: 'highlighter', label: 'Highlighter', icon: 'border_color' },
+                  { id: 'eraser', label: 'Eraser', icon: 'ink_eraser' },
+                ] as const
+              ).map((item) => {
+                const isSelected =
+                  (activeTool === 'eraser' && item.id === 'eraser') ||
+                  (activeTool === 'draw' && inkSettings.tool === item.id);
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => {
+                      setInkSettings((prev) => ({ ...prev, tool: item.id }));
+                      onChangeTool(item.id === 'eraser' ? 'eraser' : 'draw');
+                    }}
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded font-label text-[11px] font-medium cursor-pointer transition-colors ${
+                      isSelected
+                        ? 'bg-primary text-on-primary'
+                        : 'text-on-surface-variant hover:text-primary'
+                    }`}
+                  >
+                    <span className="material-symbols-outlined text-[13px]" aria-hidden="true">
+                      {item.icon}
+                    </span>
+                    {item.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            {activeTool === 'draw' && inkSettings.tool !== 'eraser' && (
+              <>
+                <div className="flex items-center gap-1 px-1.5 py-0.5 rounded bg-surface-container-lowest border border-outline-variant/60">
+                  {INK_COLOR_SWATCHES.map((swatch) => (
+                    <button
+                      key={swatch.value}
+                      type="button"
+                      title={swatch.label}
+                      aria-label={`Ink color ${swatch.label}`}
+                      onClick={() => setInkSettings((prev) => ({ ...prev, color: swatch.value }))}
+                      style={{ backgroundColor: swatch.value }}
+                      className={`w-4 h-4 rounded-full cursor-pointer transition-transform ${
+                        inkSettings.color === swatch.value
+                          ? 'ring-2 ring-primary ring-offset-1 scale-110'
+                          : ''
+                      }`}
+                    />
+                  ))}
+                </div>
+
+                <div className="inline-flex items-center gap-0.5 rounded bg-surface-container-lowest border border-outline-variant/60 p-0.5">
+                  {INK_WIDTH_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.label}
+                      type="button"
+                      onClick={() => setInkSettings((prev) => ({ ...prev, width: opt.value }))}
+                      className={`px-1.5 py-0.5 rounded font-label text-[11px] cursor-pointer ${
+                        inkSettings.width === opt.value
+                          ? 'bg-primary/15 text-primary font-semibold'
+                          : 'text-on-surface-variant hover:text-primary'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              aria-pressed={inkSettings.stylusOnly}
+              onClick={() =>
+                setInkSettings((prev) => ({
+                  ...prev,
+                  stylusOnly: !prev.stylusOnly,
+                }))
+              }
+              title="Accept only hardware stylus / pen input and ignore finger & palm touches"
+              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border font-label text-[11px] cursor-pointer ${
+                inkSettings.stylusOnly
+                  ? 'bg-primary text-on-primary border-primary'
+                  : 'bg-surface-container-lowest text-on-surface-variant border-outline-variant/60 hover:text-primary'
+              }`}
+            >
+              <span className="material-symbols-outlined text-[13px]" aria-hidden="true">
+                stylus
+              </span>
+              Stylus Only
+            </button>
+
+            <button
+              type="button"
+              disabled={inkSettings.stylusOnly}
+              aria-pressed={inkSettings.fingerDraw && !inkSettings.stylusOnly}
+              onClick={() =>
+                setInkSettings((prev) => ({
+                  ...prev,
+                  fingerDraw: !prev.fingerDraw,
+                }))
+              }
+              title="Allow finger touch drawing (palm contact is still rejected automatically)"
+              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border font-label text-[11px] cursor-pointer disabled:opacity-40 ${
+                inkSettings.fingerDraw && !inkSettings.stylusOnly
+                  ? 'bg-accent-blue-soft text-accent-blue border-accent-blue/50'
+                  : 'bg-surface-container-lowest text-on-surface-variant border-outline-variant/60 hover:text-primary'
+              }`}
+            >
+              <span className="material-symbols-outlined text-[13px]" aria-hidden="true">
+                touch_app
+              </span>
+              Finger Draw
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Phase 2A: Compact Region Clipping Hint / Status Banner */}
+      {!editMode && activeTool === 'clip' && (
+        <div className="bg-accent-blue-soft/60 border-b border-accent-blue/30 px-gutter-md py-1.5 flex items-center justify-between gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 font-body text-body-xs text-primary">
+            <span className="material-symbols-outlined text-[15px] text-accent-blue" aria-hidden="true">
+              crop
+            </span>
+            <span>
+              {clipStatusNotice ||
+                'Drag across any PDF page to select a region, then click Create Excerpt to clip it onto this PDF’s canvas.'}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setClipStatusNotice(null);
+              onChangeTool('select');
+            }}
+            className="font-label text-[11px] text-primary hover:underline cursor-pointer shrink-0"
+          >
+            Done
+          </button>
+        </div>
+      )}
+
+      {/* PDF Text Editing & Formatting Toolbar (lazy-loaded only in Edit Mode) */}
       {isPdfCanvasMode && localPdfBlob && editMode && (
-        <PdfEditToolbar
-          activeSubTool={editSubTool}
-          onChangeSubTool={setEditSubTool}
-          activePageNumber={activePageNumber}
-          isCurrentPageScanned={pdfEdit.scannedPages.includes(activePageNumber)}
-          ocrBlockCountOnPage={(pdfEdit.ocrBlocksByPage[activePageNumber] ?? []).length}
-          selectedEdit={pdfEdit.selectedEdit}
-          formattingDefaults={pdfEdit.formattingDefaults}
-          onUpdateFormatting={pdfEdit.updateFormatting}
-          onNudgeSelectedEdit={handleNudgeSelectedEdit}
-          onRequestDeleteSelectedEdit={() => {
-            if (pdfEdit.selectedEditId) {
-              setConfirmDeleteEditId(pdfEdit.selectedEditId);
-            }
-          }}
-          canUndoEdit={pdfEdit.canUndoEdit}
-          canRedoEdit={pdfEdit.canRedoEdit}
-          onUndoEdit={pdfEdit.undoEdit}
-          onRedoEdit={pdfEdit.redoEdit}
-          editCount={pdfEdit.edits.length}
-          hasUnsavedChanges={pdfEdit.hasUnsavedChanges}
-          lastSavedAt={pdfEdit.lastSavedAt}
-          savingChanges={pdfEdit.savingChanges || driveSyncing}
-          exportingPdf={pdfEdit.exportingPdf}
-          exportProgress={pdfEdit.exportProgress}
-          onSaveChanges={() => {
-            void handleSavePdfEdits();
-          }}
-          onDownloadEditedPdf={() => {
-            void pdfEdit.downloadEditedPdf(localPdfBlob, activeDoc.filename);
-          }}
-          onRevertAllEdits={() => {
-            void pdfEdit.clearAllEdits();
-          }}
-          ocrLanguage={pdfEdit.ocrLanguage}
-          onChangeOcrLanguage={pdfEdit.setOcrLanguage}
-          ocrBusy={pdfEdit.ocrBusy}
-          ocrProgress={pdfEdit.ocrProgress}
-          onRunPageOcr={() => {
-            if (pdfDocProxyRef.current) {
-              void pdfEdit.runPageOcr(pdfDocProxyRef.current, activePageNumber);
-            }
-          }}
-          onExitEditMode={() => {
-            setEditMode(false);
-            pdfEdit.setSelectedEditId(null);
-          }}
-        />
+        <Suspense
+          fallback={
+            <div className="bg-surface-container-lowest border-b border-outline-variant px-gutter-md py-2 text-body-sm text-on-surface-variant flex items-center gap-2 shrink-0">
+              <span className="material-symbols-outlined text-[15px] animate-spin" aria-hidden="true">
+                progress_activity
+              </span>
+              <span>Loading PDF edit toolbar...</span>
+            </div>
+          }
+        >
+          <LazyPdfEditToolbar
+            activeSubTool={editSubTool}
+            onChangeSubTool={setEditSubTool}
+            activePageNumber={activePageNumber}
+            isCurrentPageScanned={pdfEdit.scannedPages.includes(activePageNumber)}
+            ocrBlockCountOnPage={(pdfEdit.ocrBlocksByPage[activePageNumber] ?? []).length}
+            selectedEdit={pdfEdit.selectedEdit}
+            formattingDefaults={pdfEdit.formattingDefaults}
+            onUpdateFormatting={pdfEdit.updateFormatting}
+            onNudgeSelectedEdit={handleNudgeSelectedEdit}
+            onRequestDeleteSelectedEdit={() => {
+              if (pdfEdit.selectedEditId) {
+                setConfirmDeleteEditId(pdfEdit.selectedEditId);
+              }
+            }}
+            canUndoEdit={pdfEdit.canUndoEdit}
+            canRedoEdit={pdfEdit.canRedoEdit}
+            onUndoEdit={pdfEdit.undoEdit}
+            onRedoEdit={pdfEdit.redoEdit}
+            editCount={pdfEdit.edits.length}
+            hasUnsavedChanges={pdfEdit.hasUnsavedChanges}
+            lastSavedAt={pdfEdit.lastSavedAt}
+            savingChanges={pdfEdit.savingChanges || driveSyncing}
+            exportingPdf={pdfEdit.exportingPdf}
+            exportProgress={pdfEdit.exportProgress}
+            onSaveChanges={() => {
+              void handleSavePdfEdits();
+            }}
+            onDownloadEditedPdf={() => {
+              void pdfEdit.downloadEditedPdf(localPdfBlob, activeDoc.filename);
+            }}
+            onRevertAllEdits={() => {
+              void pdfEdit.clearAllEdits();
+            }}
+            ocrLanguage={pdfEdit.ocrLanguage}
+            onChangeOcrLanguage={pdfEdit.setOcrLanguage}
+            ocrBusy={pdfEdit.ocrBusy}
+            ocrProgress={pdfEdit.ocrProgress}
+            onRunPageOcr={() => {
+              if (pdfDocProxyRef.current) {
+                void pdfEdit.runPageOcr(pdfDocProxyRef.current, activePageNumber);
+              }
+            }}
+            onExitEditMode={() => {
+              setEditMode(false);
+              pdfEdit.setSelectedEditId(null);
+            }}
+          />
+        </Suspense>
       )}
 
       {/* Confirmation Bar before Removing an Existing Text Edit */}
@@ -2309,60 +2657,142 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
       )}
 
       {/* PDF Document Viewport */}
-      {isPdfCanvasMode && localPdfBlob ? (
-        <div className="flex-1 min-h-0 flex flex-col">
-          <PdfJsDocumentViewer
-            docId={activeDoc.id}
-            filename={activeDoc.filename}
-            pdfBlob={localPdfBlob}
-            cloudSyncStatus={
-              driveSyncing
-                ? 'uploading'
-                : activeDoc.driveFileId
-                ? 'cloud_saved'
-                : activeDoc.uploadStatus === 'sync_failed' ||
-                  activeDoc.cloudSyncStatus === 'error' ||
-                  Boolean(driveStatusError)
-                ? 'error'
-                : 'local_only'
+      {isCollapsedView ? (
+        <div
+          className="flex-1 min-h-0 flex flex-col"
+          onTouchStart={(e) => {
+            if (e.touches.length === 2) {
+              collapsePinchStartYRef.current = Math.abs(
+                e.touches[0].clientY - e.touches[1].clientY
+              );
+            } else {
+              collapsePinchStartYRef.current = null;
             }
-            driveFileId={activeDoc.driveFileId}
-            driveFolderName={googleDrive.folderName}
-            editedVersionCount={activeDoc.editedVersionCount}
-            isDriveUploading={driveSyncing}
-            zoomPercent={zoomPercent}
-            fitToWidth={fitToWidth}
-            activeTool={activeTool}
-            editMode={editMode}
-            editSubTool={editSubTool}
-            edits={pdfEdit.edits}
-            selectedEditId={pdfEdit.selectedEditId}
-            ocrBlocksByPage={pdfEdit.ocrBlocksByPage}
-            scannedPages={pdfEdit.scannedPages}
-            previewOriginalOnly={previewOriginalOnly}
+          }}
+          onTouchMove={(e) => {
+            if (e.touches.length === 2 && collapsePinchStartYRef.current !== null) {
+              const currentDistY = Math.abs(e.touches[0].clientY - e.touches[1].clientY);
+              const gesture = evaluateVerticalPinchGesture({
+                startDistanceY: collapsePinchStartYRef.current,
+                currentDistanceY: currentDistY,
+                isCollapsed: true,
+              });
+              if (gesture === 'expand') {
+                collapsePinchStartYRef.current = null;
+                setIsCollapsedView(false);
+              }
+            }
+          }}
+          onTouchEnd={() => {
+            collapsePinchStartYRef.current = null;
+          }}
+        >
+          <PdfCollapseView
+            userId={userId}
+            document={activeDoc}
+            canvas={activeCanvas}
             searchQuery={searchQuery}
-            pagesMetadata={activeDoc.pages}
-            strokes={activeDoc.strokes}
-            scrollRequest={pdfScrollRequest}
-            focusedPageNumber={focusedPdfPage}
-            onDocumentLoaded={handlePdfDocumentLoaded}
-            onPdfDocReady={handlePdfDocReady}
-            onVisiblePageChange={handlePdfVisiblePageChange}
-            onComputedFitZoom={handleComputedFitZoom}
-            onTextSelected={handlePdfCanvasTextSelected}
-            onSelectEdit={pdfEdit.setSelectedEditId}
-            onUpdateEdit={pdfEdit.updateEditOperation}
-            onClickAddTextAt={handleClickAddTextAt}
-            onClickOcrBlock={handleClickOcrBlock}
-            onTogglePageBookmark={handleTogglePdfPageBookmark}
-            onClearPageAnnotations={handleClearPdfPageAnnotations}
-            onAddStroke={handleAddPdfStroke}
-            onClearStrokes={handleClearPdfStrokes}
             onFocusCard={onFocusCard}
-            onSwitchToAnnotatedView={handleSwitchToAnnotatedView}
-            onReattachLocalPdf={handleReattachLocalPdf}
-            reattachingPdf={reattachingPdf}
+            onExpandPdf={() => setIsCollapsedView(false)}
+            onJumpToPage={(pageNum, paragraphId) => {
+              setIsCollapsedView(false);
+              onChangePage(activeDoc.id, pageNum);
+              if (isPdfCanvasMode) {
+                requestPdfPageScroll(pageNum);
+                setFocusedPdfPage(pageNum);
+                window.setTimeout(() => setFocusedPdfPage(null), 1600);
+              } else if (paragraphId && paragraphRefs.current[paragraphId]) {
+                paragraphRefs.current[paragraphId]?.scrollIntoView({
+                  behavior: 'smooth',
+                  block: 'center',
+                });
+                setSelectedParagraphId(paragraphId);
+              }
+            }}
           />
+        </div>
+      ) : isPdfCanvasMode && localPdfBlob ? (
+        <div className="flex-1 min-h-0 flex relative overflow-hidden">
+          <PdfThumbnailsDrawer
+            pdfDoc={pdfDocProxy}
+            totalPages={activeDoc.totalPages}
+            activePageNumber={activePageNumber}
+            bookmarkedPages={
+              new Set(
+                activeDoc.pages
+                  .filter((p) => p.paragraphs.some((para) => para.bookmarked))
+                  .map((p) => p.pageNumber)
+              )
+            }
+            isOpen={thumbnailsOpen}
+            onSelectPage={(pageNum) => {
+              onChangePage(activeDoc.id, pageNum);
+              requestPdfPageScroll(pageNum);
+              if (window.innerWidth < 768) {
+                setThumbnailsOpen(false);
+              }
+            }}
+            onClose={() => setThumbnailsOpen(false)}
+          />
+          <div className="flex-1 min-w-0 min-h-0 flex flex-col">
+            <PdfJsDocumentViewer
+              docId={activeDoc.id}
+              filename={activeDoc.filename}
+              pdfBlob={localPdfBlob}
+              cloudSyncStatus={
+                driveSyncing
+                  ? 'uploading'
+                  : activeDoc.driveFileId
+                  ? 'cloud_saved'
+                  : activeDoc.uploadStatus === 'sync_failed' ||
+                    activeDoc.cloudSyncStatus === 'error' ||
+                    Boolean(driveStatusError)
+                  ? 'error'
+                  : 'local_only'
+              }
+              driveFileId={activeDoc.driveFileId}
+              driveFolderName={googleDrive.folderName}
+              editedVersionCount={activeDoc.editedVersionCount}
+              isDriveUploading={driveSyncing}
+              zoomPercent={zoomPercent}
+              fitToWidth={fitToWidth}
+              activeTool={activeTool}
+              inkSettings={inkSettings}
+              editMode={editMode}
+              editSubTool={editSubTool}
+              edits={pdfEdit.edits}
+              selectedEditId={pdfEdit.selectedEditId}
+              ocrBlocksByPage={pdfEdit.ocrBlocksByPage}
+              scannedPages={pdfEdit.scannedPages}
+              previewOriginalOnly={previewOriginalOnly}
+              searchQuery={searchQuery}
+              pagesMetadata={activeDoc.pages}
+              strokes={activeDoc.strokes}
+              scrollRequest={pdfScrollRequest}
+              focusedPageNumber={focusedPdfPage}
+              isClippingRegion={isClippingRegion}
+              onDocumentLoaded={handlePdfDocumentLoaded}
+              onPdfDocReady={handlePdfDocReady}
+              onVisiblePageChange={handlePdfVisiblePageChange}
+              onComputedFitZoom={handleComputedFitZoom}
+              onTextSelected={handlePdfCanvasTextSelected}
+              onCreateRegionClip={handleCreateRegionClip}
+              onRequestCollapse={() => setIsCollapsedView(true)}
+              onSelectEdit={pdfEdit.setSelectedEditId}
+              onUpdateEdit={pdfEdit.updateEditOperation}
+              onClickAddTextAt={handleClickAddTextAt}
+              onClickOcrBlock={handleClickOcrBlock}
+              onTogglePageBookmark={handleTogglePdfPageBookmark}
+              onClearPageAnnotations={handleClearPdfPageAnnotations}
+              onAddStroke={handleAddPdfStroke}
+              onDeleteStrokes={handleDeletePdfStrokes}
+              onClearStrokes={handleClearPdfStrokes}
+              onFocusCard={onFocusCard}
+              onSwitchToAnnotatedView={handleSwitchToAnnotatedView}
+              onReattachLocalPdf={handleReattachLocalPdf}
+              reattachingPdf={reattachingPdf}
+            />
+          </div>
         </div>
       ) : (
       <div className="flex-1 p-gutter-md sm:p-gutter-lg overflow-y-auto flex justify-center">

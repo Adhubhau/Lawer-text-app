@@ -8,8 +8,8 @@ import {
   PdfTextAlign,
   PdfTextEditOperation,
 } from '../../types/pdfEditor';
-import { EditFormattingDefaults } from '../../hooks/usePdfEditSession';
-import { OcrProgressUpdate } from '../../services/pdf/pdfOcrService';
+import type { EditFormattingDefaults } from '../../hooks/usePdfEditSession';
+import type { OcrProgressUpdate } from '../../services/pdf/pdfOcrService';
 
 export type PdfEditSubTool = 'select_edit' | 'add_text';
 

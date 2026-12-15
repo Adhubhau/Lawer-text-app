@@ -88,9 +88,44 @@ export function hasValidPdfSignature(bytes: Uint8Array): boolean {
   return false;
 }
 
+export interface PdfJsResourceConfig {
+  cMapUrl: string;
+  cMapPacked: boolean;
+  standardFontDataUrl: string;
+}
+
+/**
+ * Returns local offline PDF.js CMap and Standard Font URLs for both browser
+ * (staged at `/cmaps/` and `/standard_fonts/` by Vite + PWA Workbox) and Node
+ * test/verification environments (`node_modules/pdfjs-dist/.../`).
+ */
+export function getPdfJsResourceUrls(): PdfJsResourceConfig {
+  if (typeof window === 'undefined') {
+    return {
+      cMapUrl: 'node_modules/pdfjs-dist/cmaps/',
+      cMapPacked: true,
+      standardFontDataUrl: 'node_modules/pdfjs-dist/standard_fonts/',
+    };
+  }
+
+  const rawBase =
+    typeof import.meta !== 'undefined' &&
+    typeof (import.meta as { env?: { BASE_URL?: string } }).env?.BASE_URL === 'string'
+      ? (import.meta as { env?: { BASE_URL?: string } }).env!.BASE_URL!
+      : '/';
+  const base = rawBase.endsWith('/') ? rawBase : `${rawBase}/`;
+
+  return {
+    cMapUrl: `${base}cmaps/`,
+    cMapPacked: true,
+    standardFontDataUrl: `${base}standard_fonts/`,
+  };
+}
+
 /**
  * Loads a PDF Blob into a PDF.js PDFDocumentProxy using raw binary data (Uint8Array).
- * Avoids blob: URLs and Chrome's built-in iframe PDF plugin entirely.
+ * Avoids blob: URLs and Chrome's built-in iframe PDF plugin entirely, and loads
+ * CMaps and standard PDF fonts strictly from local staged assets for offline support.
  */
 export async function loadPdfDocumentFromBlob(blob: Blob): Promise<PDFDocumentProxy> {
   ensurePdfJsWorkerConfigured();
@@ -108,8 +143,12 @@ export async function loadPdfDocumentFromBlob(blob: Blob): Promise<PDFDocumentPr
     );
   }
 
+  const { cMapUrl, cMapPacked, standardFontDataUrl } = getPdfJsResourceUrls();
   const loadingTask = getDocument({
     data: bytes,
+    cMapUrl,
+    cMapPacked,
+    standardFontDataUrl,
     useSystemFonts: true,
   });
 

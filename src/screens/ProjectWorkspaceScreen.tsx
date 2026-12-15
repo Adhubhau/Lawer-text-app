@@ -1,15 +1,22 @@
-import React, { useEffect, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useState } from 'react';
 import {
   MobilePaneSwitcher,
   ResponsivePaneMode,
 } from '../components/workspace/MobilePaneSwitcher';
+import { OfflineIndicator } from '../components/pwa/OfflineIndicator';
 import { PdfReaderPanel } from '../components/workspace/PdfReaderPanel';
 import { ResearchCanvasPanel } from '../components/workspace/ResearchCanvasPanel';
 import { TopToolbar } from '../components/workspace/TopToolbar';
-import { ActiveDialog, WorkspaceDialogs } from '../components/workspace/WorkspaceDialogs';
+import type { ActiveDialog } from '../components/workspace/WorkspaceDialogs';
 import { useFirebaseStatus } from '../hooks/useFirebaseStatus';
 import { useWorkspaceStore } from '../hooks/useWorkspaceStore';
 import { LegalDocument } from '../types/workspace';
+
+const LazyWorkspaceDialogs = lazy(() =>
+  import('../components/workspace/WorkspaceDialogs').then((m) => ({
+    default: m.WorkspaceDialogs,
+  }))
+);
 
 /**
  * Primary screen imported from Google Stitch: Project Workspace — Desktop.
@@ -88,6 +95,22 @@ export const ProjectWorkspaceScreen: React.FC = () => {
     }
   };
 
+  const handleAddImageClipCard = (params: {
+    docId: string;
+    pageNumber: number;
+    clipBlobId: string;
+    clipRect: { x: number; y: number; width: number; height: number };
+    imageWidth: number;
+    imageHeight: number;
+    citation?: string;
+    caption?: string;
+  }) => {
+    store.addImageClipCard(params);
+    if (responsiveMode === 'pdf' && window.innerWidth < 1024) {
+      setResponsiveMode('canvas');
+    }
+  };
+
   const pdfVisibilityClass =
     responsiveMode === 'pdf'
       ? 'flex col-span-12 lg:col-span-6'
@@ -122,6 +145,14 @@ export const ProjectWorkspaceScreen: React.FC = () => {
         onOpenSettings={() => setActiveDialog('settings')}
       />
 
+      <OfflineIndicator
+        userId={firebaseStatus.user?.uid ?? null}
+        cloudBackendConfigured={firebaseStatus.status !== 'configuration_missing'}
+        migrationError={store.migrationError}
+        retryingMigration={store.retryingMigration}
+        onRetryMigration={store.retryMigration}
+      />
+
       <MobilePaneSwitcher
         mode={responsiveMode}
         onChangeMode={setResponsiveMode}
@@ -140,6 +171,7 @@ export const ProjectWorkspaceScreen: React.FC = () => {
           documents={store.matter.documents}
           closedDocuments={store.matter.closedDocuments}
           activeDocId={store.matter.activeDocId}
+          activeCanvas={store.activeCanvas}
           activeTool={store.activeTool}
           activeColor={store.activeColor}
           focusedParagraphId={store.focusedParagraphId}
@@ -160,12 +192,15 @@ export const ProjectWorkspaceScreen: React.FC = () => {
           onClearParagraphAnnotations={store.clearParagraphAnnotations}
           onToggleBookmark={store.toggleBookmark}
           onLinkExcerptToCanvas={handleLinkExcerptToCanvas}
+          onAddImageClipCard={handleAddImageClipCard}
           onFocusCard={handleFocusCard}
           onAddStroke={store.addStroke}
+          onDeleteStrokes={store.deleteStrokes}
           onClearStrokes={store.clearStrokes}
         />
 
         <ResearchCanvasPanel
+          userId={firebaseStatus.user?.uid ?? null}
           activeDocId={store.matter.activeDocId}
           activeDocFilename={activeDoc?.filename}
           canvasState={store.activeCanvas}
@@ -185,24 +220,29 @@ export const ProjectWorkspaceScreen: React.FC = () => {
         />
       </main>
 
-      <WorkspaceDialogs
-        activeDialog={activeDialog}
-        onClose={handleCloseDialog}
-        onOpenDriveFiles={() => setActiveDialog('drive_files')}
-        matter={store.matter}
-        settings={store.settings}
-        firebaseStatus={firebaseStatus}
-        pendingRemoveDoc={pendingRemoveDoc}
-        onAddDocument={store.addDocument}
-        onSelectDocument={store.selectDocument}
-        onReopenDocument={store.reopenDocument}
-        onRenameDocument={store.renameDocument}
-        onRequestRemoveDoc={handleRequestRemoveDoc}
-        onCloseDocumentTab={store.closeDocumentTab}
-        onDeleteDocumentPermanently={store.deleteDocumentPermanently}
-        onUpdateSettings={store.updateSettings}
-        onResetWorkspace={store.resetWorkspace}
-      />
+      {activeDialog && (
+        <Suspense fallback={null}>
+          <LazyWorkspaceDialogs
+            activeDialog={activeDialog}
+            onClose={handleCloseDialog}
+            onOpenDriveFiles={() => setActiveDialog('drive_files')}
+            matter={store.matter}
+            settings={store.settings}
+            firebaseStatus={firebaseStatus}
+            pendingRemoveDoc={pendingRemoveDoc}
+            onAddDocument={store.addDocument}
+            onSelectDocument={store.selectDocument}
+            onReopenDocument={store.reopenDocument}
+            onRenameDocument={store.renameDocument}
+            onRequestRemoveDoc={handleRequestRemoveDoc}
+            onCloseDocumentTab={store.closeDocumentTab}
+            onDeleteDocumentPermanently={store.deleteDocumentPermanently}
+            onUpdateSettings={store.updateSettings}
+            onResetWorkspace={store.resetWorkspace}
+            onWorkspaceRestored={store.reloadWorkspaceFromLocal}
+          />
+        </Suspense>
+      )}
     </div>
   );
 };
