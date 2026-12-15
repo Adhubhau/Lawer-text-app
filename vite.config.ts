@@ -145,10 +145,10 @@ export default defineConfig(() => {
           navigateFallback: 'index.html',
           navigateFallbackDenylist: [/^\/api\//, /^\/__\//, /^\/auth\//],
           runtimeCaching: [
-            // Strictly NEVER cache Google OAuth, Google Drive API, Firebase Auth/Firestore, or Razorpay payments
+            // Strictly NEVER cache Google OAuth, Google Drive API, Firebase Auth/Firestore, Supabase Auth/API, or Razorpay payments
             {
               urlPattern:
-                /^https:\/\/(accounts\.google\.com|oauth2\.googleapis\.com|www\.googleapis\.com|apis\.google\.com|securetoken\.googleapis\.com|identitytoolkit\.googleapis\.com|firestore\.googleapis\.com|firebaseinstallations\.googleapis\.com|api\.razorpay\.com|checkout\.razorpay\.com)\/.*/i,
+                /^https:\/\/(accounts\.google\.com|oauth2\.googleapis\.com|www\.googleapis\.com|apis\.google\.com|securetoken\.googleapis\.com|identitytoolkit\.googleapis\.com|firestore\.googleapis\.com|firebaseinstallations\.googleapis\.com|api\.razorpay\.com|checkout\.razorpay\.com|[^/]+\.supabase\.co)\/.*/i,
               handler: 'NetworkOnly',
             },
             // Strictly NEVER cache auth endpoints, payment endpoints, webhooks, or signed URLs

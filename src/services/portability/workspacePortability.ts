@@ -607,6 +607,57 @@ function sanitizeCard(raw: unknown, docId: string | undefined, fallbackId: strin
   if (isFiniteNumber(raw.imageHeight) && raw.imageHeight > 0) {
     card.imageHeight = Math.round(raw.imageHeight);
   }
+  if (typeof raw.createdAt === 'string' && raw.createdAt.trim()) {
+    card.createdAt = clampString(raw.createdAt.trim(), 40);
+  }
+  if (isFiniteNumber(raw.noteOrder)) {
+    card.noteOrder = Math.round(raw.noteOrder);
+  }
+  if (typeof raw.comment === 'string') {
+    card.comment = clampString(raw.comment, 20000);
+  }
+  if (Array.isArray(raw.tags)) {
+    card.tags = raw.tags
+      .filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
+      .map((t) => clampString(t.trim(), 40))
+      .slice(0, 20);
+  }
+  if (typeof raw.collapsed === 'boolean') {
+    card.collapsed = raw.collapsed;
+  }
+  if (isFiniteNumber(raw.cardHeight) && raw.cardHeight >= 80 && raw.cardHeight <= 1600) {
+    card.cardHeight = Math.round(raw.cardHeight);
+  }
+  if (typeof raw.sourceText === 'string') {
+    card.sourceText = clampString(raw.sourceText, 20000);
+  }
+  if (typeof raw.sourceDocTitle === 'string') {
+    card.sourceDocTitle = clampString(raw.sourceDocTitle, 240);
+  }
+  if (Array.isArray(raw.sourceRects)) {
+    const rects: PdfHighlightRect[] = [];
+    for (const r of raw.sourceRects) {
+      if (
+        isPlainObject(r) &&
+        isFiniteNumber(r.x) &&
+        isFiniteNumber(r.y) &&
+        isFiniteNumber(r.width) &&
+        isFiniteNumber(r.height)
+      ) {
+        rects.push({ x: r.x, y: r.y, width: r.width, height: r.height });
+      }
+      if (rects.length >= 120) break;
+    }
+    if (rects.length > 0) {
+      card.sourceRects = rects;
+    }
+  }
+  if (isFiniteNumber(raw.sourceZoomPercent) && raw.sourceZoomPercent >= 25 && raw.sourceZoomPercent <= 400) {
+    card.sourceZoomPercent = Math.round(raw.sourceZoomPercent);
+  }
+  if (VALID_ANNOTATION_COLORS.has(raw.highlightColor as AnnotationColor)) {
+    card.highlightColor = raw.highlightColor as AnnotationColor;
+  }
 
   if (isPlainObject(raw.jumpTarget)) {
     const jt = raw.jumpTarget;

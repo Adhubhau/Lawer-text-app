@@ -36,6 +36,7 @@ import {
   migrateLegacySharedCanvas,
   normalizeCanvasViewport,
 } from '../workspace/documentCanvasUtils';
+import { mergeLocalResearchNoteMetadata } from '../workspace/researchNotesUtils';
 import { DexieWorkspaceRepository } from '../db/dexieWorkspaceRepository';
 import {
   DeleteDocumentOptions,
@@ -852,10 +853,12 @@ export class FirebaseWorkspaceRepository implements WorkspaceRepository {
       };
 
       // Map locally known cardId/linkId -> documentId to preserve per-PDF ownership if remote notes predate documentId
+      const localCardById = new Map<string, CanvasCard>();
       const localCardDocMap = new Map<string, string>();
       const localLinkDocMap = new Map<string, string>();
       for (const [docId, canvas] of Object.entries(localSnapshot.matter.canvasesByDocId ?? {})) {
         for (const c of canvas?.cards ?? []) {
+          localCardById.set(c.id, c);
           localCardDocMap.set(c.id, docId);
         }
         for (const l of canvas?.links ?? []) {
@@ -874,7 +877,7 @@ export class FirebaseWorkspaceRepository implements WorkspaceRepository {
             ? sanitizeId(data.sourceDocumentId, '')
             : '';
         const resolvedOwnerDocId = remoteDocId || sourceDocId || localCardDocMap.get(d.id) || undefined;
-        return {
+        const baseRemoteCard: CanvasCard = {
           id: d.id,
           documentId: resolvedOwnerDocId,
           type: sanitizeCardType(data.cardType),
@@ -900,6 +903,7 @@ export class FirebaseWorkspaceRepository implements WorkspaceRepository {
                 }
               : undefined,
         };
+        return mergeLocalResearchNoteMetadata(baseRemoteCard, localCardById.get(d.id));
       });
 
       const remoteLinks: CanvasLink[] = linksSnap.docs.map((d) => {

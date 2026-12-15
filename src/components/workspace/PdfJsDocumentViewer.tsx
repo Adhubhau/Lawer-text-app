@@ -36,12 +36,21 @@ export interface PdfSelectionPayload {
   pageNumber: number;
   text: string;
   rects: PdfHighlightRect[];
+  anchorPoint?: { x: number; y: number };
   estimatedFontSizePt?: number;
   sampledBackgroundHex?: string;
 }
 
 export interface PdfScrollRequest {
   pageNumber: number;
+  sourceRects?: PdfHighlightRect[];
+  nonce: number;
+}
+
+export interface PdfFocusedSourceHighlight {
+  pageNumber: number;
+  rects: PdfHighlightRect[];
+  cardId?: string;
   nonce: number;
 }
 
@@ -70,6 +79,8 @@ interface PdfJsDocumentViewerProps {
   strokes: FreehandStroke[];
   scrollRequest: PdfScrollRequest | null;
   focusedPageNumber: number | null;
+  focusedSourceHighlight?: PdfFocusedSourceHighlight | null;
+  linkedCardsByPage?: Map<number, Array<{ id: string; label: string }>>;
   isClippingRegion?: boolean;
   onDocumentLoaded: (numPages: number) => void;
   onPdfDocReady?: (doc: PDFDocumentProxy | null) => void;
@@ -193,6 +204,8 @@ interface PdfPageCanvasCardProps {
   pageMeta?: DocumentPage;
   pageStrokes: FreehandStroke[];
   isFocused: boolean;
+  focusedHighlightRects?: PdfHighlightRect[] | null;
+  pageLinkedCards?: Array<{ id: string; label: string }>;
   shouldRender: boolean;
   isClippingRegion: boolean;
   onRegisterElement: (pageNumber: number, el: HTMLDivElement | null) => void;
@@ -245,6 +258,8 @@ const PdfPageCanvasCard: React.FC<PdfPageCanvasCardProps> = React.memo(
     pageMeta,
     pageStrokes,
     isFocused,
+    focusedHighlightRects,
+    pageLinkedCards,
     shouldRender,
     isClippingRegion,
     onRegisterElement,
@@ -574,11 +589,20 @@ const PdfPageCanvasCard: React.FC<PdfPageCanvasCardProps> = React.memo(
         Math.min(48, Math.round((avgHeightPx / Math.max(0.25, scale)) * 0.82))
       );
       const sampledBackgroundHex = sampleCanvasBackgroundHex(canvasRef.current, rects[0]);
+      const rangeRect = range.getBoundingClientRect();
+      const anchorPoint =
+        rangeRect.width > 0 || rangeRect.height > 0
+          ? {
+              x: rangeRect.left + rangeRect.width / 2,
+              y: rangeRect.top,
+            }
+          : undefined;
 
       onTextSelected({
         pageNumber,
         text: selectedText,
         rects,
+        anchorPoint,
         estimatedFontSizePt,
         sampledBackgroundHex,
       });
@@ -753,18 +777,43 @@ const PdfPageCanvasCard: React.FC<PdfPageCanvasCardProps> = React.memo(
                 Bookmarked
               </span>
             )}
-            {linkedParagraph?.linkedCardId && (
-              <button
-                type="button"
-                onClick={() => {
-                  if (linkedParagraph.linkedCardId) {
-                    onFocusCard(linkedParagraph.linkedCardId);
-                  }
-                }}
-                className="font-label text-label-sm text-accent-blue bg-surface-container-lowest border border-outline-variant px-2 py-0.5 rounded-sm hover:border-accent-blue transition-colors cursor-pointer"
-              >
-                {linkedParagraph.linkedLabel ?? 'View Excerpt →'}
-              </button>
+            {pageLinkedCards && pageLinkedCards.length > 0 ? (
+              <div className="inline-flex items-center gap-1 flex-wrap">
+                {pageLinkedCards.slice(0, 3).map((linked) => (
+                  <button
+                    key={linked.id}
+                    type="button"
+                    onClick={() => onFocusCard(linked.id)}
+                    className="font-label text-label-sm text-accent-blue bg-surface-container-lowest border border-outline-variant px-2 py-0.5 rounded-sm hover:border-accent-blue transition-colors cursor-pointer whitespace-nowrap"
+                    title="Jump to linked Research Note"
+                  >
+                    {linked.label}
+                  </button>
+                ))}
+                {pageLinkedCards.length > 3 && (
+                  <button
+                    type="button"
+                    onClick={() => onFocusCard(pageLinkedCards[0].id)}
+                    className="font-mono text-[11px] text-accent-blue hover:underline cursor-pointer"
+                  >
+                    +{pageLinkedCards.length - 3} notes
+                  </button>
+                )}
+              </div>
+            ) : (
+              linkedParagraph?.linkedCardId && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (linkedParagraph.linkedCardId) {
+                      onFocusCard(linkedParagraph.linkedCardId);
+                    }
+                  }}
+                  className="font-label text-label-sm text-accent-blue bg-surface-container-lowest border border-outline-variant px-2 py-0.5 rounded-sm hover:border-accent-blue transition-colors cursor-pointer"
+                >
+                  {linkedParagraph.linkedLabel ?? 'View Note →'}
+                </button>
+              )
             )}
           </div>
 
@@ -876,6 +925,25 @@ const PdfPageCanvasCard: React.FC<PdfPageCanvasCardProps> = React.memo(
                   );
                 })
               )}
+            </div>
+          )}
+
+          {/* 2b. Temporary Source Navigation Emphasis Highlight */}
+          {focusedHighlightRects && focusedHighlightRects.length > 0 && (
+            <div className="pointer-events-none absolute inset-0 z-[5]">
+              {focusedHighlightRects.map((rect, idx) => (
+                <div
+                  key={`focused-src-${idx}`}
+                  style={{
+                    left: `${Math.max(0, rect.x * 100 - 0.5)}%`,
+                    top: `${Math.max(0, rect.y * 100 - 0.35)}%`,
+                    width: `${Math.min(100, rect.width * 100 + 1)}%`,
+                    height: `${Math.min(100, rect.height * 100 + 0.7)}%`,
+                    backgroundColor: 'rgba(37, 99, 235, 0.22)',
+                  }}
+                  className="absolute rounded-[3px] ring-2 ring-accent-blue animate-pulse"
+                />
+              ))}
             </div>
           )}
 
@@ -1076,6 +1144,8 @@ export const PdfJsDocumentViewer: React.FC<PdfJsDocumentViewerProps> = ({
   strokes,
   scrollRequest,
   focusedPageNumber,
+  focusedSourceHighlight,
+  linkedCardsByPage,
   isClippingRegion = false,
   onDocumentLoaded,
   onPdfDocReady,
@@ -1400,8 +1470,22 @@ export const PdfJsDocumentViewer: React.FC<PdfJsDocumentViewerProps> = ({
 
     if (el) {
       lastReportedPageRef.current = targetPage;
-      programmaticScrollUntilRef.current = Date.now() + 650;
-      el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      programmaticScrollUntilRef.current = Date.now() + 700;
+      const container = scrollContainerRef.current;
+      const firstRect = scrollRequest.sourceRects?.[0];
+      if (container && firstRect) {
+        const containerRect = container.getBoundingClientRect();
+        const elRect = el.getBoundingClientRect();
+        const pageTopInContainer = elRect.top - containerRect.top + container.scrollTop;
+        const rectOffsetPx = firstRect.y * el.offsetHeight;
+        const desiredScrollTop = Math.max(
+          0,
+          pageTopInContainer + rectOffsetPx - container.clientHeight * 0.32
+        );
+        container.scrollTo({ top: desiredScrollTop, behavior: 'smooth' });
+      } else {
+        el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
     }
   }, [scrollRequest, loadState, numPages]);
 
@@ -1625,6 +1709,12 @@ export const PdfJsDocumentViewer: React.FC<PdfJsDocumentViewerProps> = ({
                 pageMeta={pageMetaByNumber.get(pageNumber)}
                 pageStrokes={strokesByPage.get(pageNumber) ?? EMPTY_STROKES}
                 isFocused={focusedPageNumber === pageNumber}
+                focusedHighlightRects={
+                  focusedSourceHighlight?.pageNumber === pageNumber
+                    ? focusedSourceHighlight.rects
+                    : null
+                }
+                pageLinkedCards={linkedCardsByPage?.get(pageNumber)}
                 shouldRender={renderedPages.has(pageNumber)}
                 isClippingRegion={isClippingRegion}
                 onRegisterElement={registerPageElement}

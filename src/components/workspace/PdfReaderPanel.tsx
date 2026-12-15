@@ -11,6 +11,7 @@ import {
   PdfInkSettings,
   PdfStrokePoint,
   PdfTool,
+  SourceJumpRequest,
   StrokeCoordSpace,
   TextSpanAnnotation,
 } from '../../types/workspace';
@@ -38,10 +39,12 @@ import { IconButton } from '../ui/IconButton';
 import { PdfCollapseView } from './PdfCollapseView';
 import type { PdfEditSubTool } from './PdfEditToolbar';
 import {
+  PdfFocusedSourceHighlight,
   PdfJsDocumentViewer,
   PdfScrollRequest,
   PdfSelectionPayload,
 } from './PdfJsDocumentViewer';
+import { PdfSelectionToolbar } from './PdfSelectionToolbar';
 import { PdfThumbnailsDrawer } from './PdfThumbnailsDrawer';
 
 const LazyPdfEditToolbar = lazy(() =>
@@ -59,6 +62,7 @@ interface PdfReaderPanelProps {
   activeTool: PdfTool;
   activeColor: AnnotationColor;
   focusedParagraphId: string | null;
+  sourceJumpRequest?: SourceJumpRequest | null;
   className?: string;
   onSelectDoc: (docId: string) => void;
   onOpenAddDoc: () => void;
@@ -119,6 +123,12 @@ interface PdfReaderPanelProps {
     paragraphNumber: string;
     quote: string;
     citation: string;
+    sourceDocTitle?: string;
+    sourceRects?: PdfHighlightRect[];
+    sourceZoomPercent?: number;
+    highlightColor?: AnnotationColor;
+    tags?: string[];
+    autoFocusComment?: boolean;
   }) => void;
   onAddImageClipCard?: (params: {
     docId: string;
@@ -155,6 +165,7 @@ interface PendingSelection {
   end: number;
   text: string;
   rects?: PdfHighlightRect[];
+  anchorPoint?: { x: number; y: number };
   estimatedFontSizePt?: number;
   sampledBackgroundHex?: string;
 }
@@ -274,6 +285,7 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
   activeTool,
   activeColor,
   focusedParagraphId,
+  sourceJumpRequest,
   className = '',
   onSelectDoc,
   onOpenAddDoc,
@@ -315,9 +327,11 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
   const [searchQuery, setSearchQuery] = useState('');
   const [currentStroke, setCurrentStroke] = useState<Array<{ x: number; y: number }>>([]);
   const [isDrawing, setIsDrawing] = useState(false);
-  const [viewOriginalPdf, setViewOriginalPdf] = useState(false);
+  const [viewOriginalPdf, setViewOriginalPdf] = useState(true);
   const [pdfScrollRequest, setPdfScrollRequest] = useState<PdfScrollRequest | null>(null);
   const [focusedPdfPage, setFocusedPdfPage] = useState<number | null>(null);
+  const [focusedSourceHighlight, setFocusedSourceHighlight] =
+    useState<PdfFocusedSourceHighlight | null>(null);
   const [editMode, setEditMode] = useState(false);
   const [editSubTool, setEditSubTool] = useState<PdfEditSubTool>('select_edit');
   const [previewOriginalOnly, setPreviewOriginalOnly] = useState(false);
@@ -376,10 +390,61 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
     return activeDoc.pages.findIndex((p) => p.pageNumber === currentPageObj.pageNumber);
   }, [activeDoc, currentPageObj]);
 
-  const requestPdfPageScroll = useCallback((pageNumber: number) => {
-    scrollNonceRef.current += 1;
-    setPdfScrollRequest({ pageNumber, nonce: scrollNonceRef.current });
-  }, []);
+  const requestPdfPageScroll = useCallback(
+    (pageNumber: number, sourceRects?: PdfHighlightRect[]) => {
+      scrollNonceRef.current += 1;
+      setPdfScrollRequest({ pageNumber, sourceRects, nonce: scrollNonceRef.current });
+    },
+    []
+  );
+
+  // Bidirectional source navigation: jump to page, restore zoom, scroll directly to sourceRects,
+  // and temporarily visually emphasize the exact source passage.
+  useEffect(() => {
+    if (!sourceJumpRequest || !activeDoc || sourceJumpRequest.docId !== activeDoc.id) return;
+    setIsCollapsedView(false);
+    if (
+      typeof sourceJumpRequest.sourceZoomPercent === 'number' &&
+      sourceJumpRequest.sourceZoomPercent >= 50 &&
+      sourceJumpRequest.sourceZoomPercent <= 250
+    ) {
+      setFitToWidth(false);
+      setZoomPercent(sourceJumpRequest.sourceZoomPercent);
+    }
+
+    if (viewOriginalPdf && localPdfState === 'ready' && localPdfBlob) {
+      requestPdfPageScroll(sourceJumpRequest.pageNumber, sourceJumpRequest.sourceRects);
+      setFocusedPdfPage(sourceJumpRequest.pageNumber);
+      if (sourceJumpRequest.sourceRects && sourceJumpRequest.sourceRects.length > 0) {
+        setFocusedSourceHighlight({
+          pageNumber: sourceJumpRequest.pageNumber,
+          rects: sourceJumpRequest.sourceRects,
+          cardId: sourceJumpRequest.cardId,
+          nonce: sourceJumpRequest.nonce,
+        });
+      }
+      const timer = window.setTimeout(() => {
+        setFocusedPdfPage(null);
+        setFocusedSourceHighlight(null);
+      }, 2400);
+      return () => window.clearTimeout(timer);
+    }
+
+    if (sourceJumpRequest.paragraphId && paragraphRefs.current[sourceJumpRequest.paragraphId]) {
+      paragraphRefs.current[sourceJumpRequest.paragraphId]?.scrollIntoView({
+        behavior: 'smooth',
+        block: 'center',
+      });
+      setSelectedParagraphId(sourceJumpRequest.paragraphId);
+    }
+  }, [
+    sourceJumpRequest,
+    activeDoc,
+    viewOriginalPdf,
+    localPdfState,
+    localPdfBlob,
+    requestPdfPageScroll,
+  ]);
 
   useEffect(() => {
     if (!focusedParagraphId) return;
@@ -397,6 +462,20 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
       setSelectedParagraphId(focusedParagraphId);
     }
   }, [focusedParagraphId, activeDocId, activeDoc?.currentPage, viewOriginalPdf, requestPdfPageScroll]);
+
+  const linkedCardsByPage = useMemo(() => {
+    const map = new Map<number, Array<{ id: string; label: string }>>();
+    const cards = activeCanvas?.cards ?? [];
+    cards.forEach((card, index) => {
+      const pageNum = card.jumpTarget?.pageNumber;
+      if (!pageNum || card.jumpTarget?.docId !== activeDoc?.id) return;
+      const list = map.get(pageNum) ?? [];
+      const shortLabel = card.categoryLabel?.trim() || `Note #${index + 1}`;
+      list.push({ id: card.id, label: `${shortLabel} →` });
+      map.set(pageNum, list);
+    });
+    return map;
+  }, [activeCanvas?.cards, activeDoc?.id]);
 
   useEffect(() => {
     setPendingSelection(null);
@@ -1059,6 +1138,7 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
         end,
         text: selection.text,
         rects: selection.rects,
+        anchorPoint: selection.anchorPoint,
         estimatedFontSizePt: selection.estimatedFontSizePt,
         sampledBackgroundHex: selection.sampledBackgroundHex,
       });
@@ -1289,6 +1369,16 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
         ? index + selectedText.length
         : Math.min(paragraph.text.length, selectedText.length);
 
+    let anchorPoint: { x: number; y: number } | undefined;
+    try {
+      const rect = sel.getRangeAt(0).getBoundingClientRect();
+      if (rect.width > 0 || rect.height > 0) {
+        anchorPoint = { x: rect.left + rect.width / 2, y: rect.top };
+      }
+    } catch {
+      anchorPoint = undefined;
+    }
+
     if (activeTool === 'highlight' || activeTool === 'underline' || activeTool === 'strikeout') {
       const style: AnnotationStyle = activeTool;
       onAddAnnotation(activeDoc.id, currentPageObj.pageNumber, paragraph.id, {
@@ -1310,6 +1400,7 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
         start,
         end,
         text: selectedText,
+        anchorPoint,
       });
       sel.removeAllRanges();
     } else {
@@ -1320,6 +1411,7 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
         start,
         end,
         text: selectedText,
+        anchorPoint,
       });
     }
   };
@@ -2570,90 +2662,115 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
         </div>
       )}
 
-      {/* Selection Floating Action Banner */}
+      {/* Floating Contextual PDF Text Selection Toolbar */}
       {pendingSelection && (
-        <div className="bg-primary text-on-primary px-gutter-md py-2 flex flex-wrap items-center justify-between gap-2 shrink-0">
-          <div className="flex items-center gap-2 min-w-0 flex-1">
-            <span className="font-mono text-mono-sm bg-primary-container px-2 py-0.5 rounded shrink-0">
-              p. {pendingSelection.pageNumber} • Para {pendingSelection.paragraphNumber}
-            </span>
-            <span className="text-body-sm truncate">“{pendingSelection.text}”</span>
-          </div>
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
-            {isPdfCanvasMode && pendingSelection.rects && pendingSelection.rects.length > 0 && (
-              <>
-                <button
-                  type="button"
-                  onClick={handleStartEditSelectedText}
-                  className="inline-flex items-center gap-1 px-3 py-1 rounded bg-surface-container-lowest text-primary font-label text-label-sm hover:bg-surface-container cursor-pointer whitespace-nowrap"
-                >
-                  <span className="material-symbols-outlined text-[14px]">edit</span>
-                  Edit Text
-                </button>
-
-                {!confirmDeleteSelection ? (
-                  <button
-                    type="button"
-                    onClick={() => setConfirmDeleteSelection(true)}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-error/90 text-white font-label text-label-sm hover:bg-error cursor-pointer whitespace-nowrap"
-                  >
-                    <span className="material-symbols-outlined text-[14px]">delete</span>
-                    Delete Text
-                  </button>
-                ) : (
-                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-error text-white font-label text-label-sm">
-                    <span>Confirm delete?</span>
-                    <button
-                      type="button"
-                      onClick={handleConfirmDeleteSelectedText}
-                      className="underline font-bold cursor-pointer px-1"
-                    >
-                      Yes
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setConfirmDeleteSelection(false)}
-                      className="opacity-85 hover:opacity-100 cursor-pointer px-1"
-                    >
-                      No
-                    </button>
-                  </span>
-                )}
-              </>
-            )}
-
-            <button
-              type="button"
-              onClick={() => {
-                onLinkExcerptToCanvas({
-                  docId: activeDoc.id,
-                  pageNumber: pendingSelection.pageNumber,
-                  paragraphId: pendingSelection.paragraphId,
-                  paragraphNumber: pendingSelection.paragraphNumber,
-                  quote: pendingSelection.text,
-                  citation: activeDoc.filename.replace(/\.pdf$/i, '').replace(/_/g, ' '),
-                });
-                setPendingSelection(null);
-                setConfirmDeleteSelection(false);
-              }}
-              className="inline-flex items-center gap-1 px-3 py-1 rounded bg-accent-blue text-on-primary font-label text-label-sm hover:bg-blue-500 cursor-pointer whitespace-nowrap"
-            >
-              <span className="material-symbols-outlined text-[14px]">add_link</span>
-              Link to Canvas
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setPendingSelection(null);
-                setConfirmDeleteSelection(false);
-              }}
-              aria-label="Dismiss selection bar"
-              className="text-on-primary-container hover:text-white cursor-pointer"
-            >
-              <span className="material-symbols-outlined text-[16px]">close</span>
-            </button>
-          </div>
-        </div>
+        <PdfSelectionToolbar
+          selectedText={pendingSelection.text}
+          pageNumber={pendingSelection.pageNumber}
+          paragraphNumber={pendingSelection.paragraphNumber}
+          activeColor={activeColor}
+          anchorPoint={pendingSelection.anchorPoint}
+          hasCanvasRects={Boolean(
+            isPdfCanvasMode && pendingSelection.rects && pendingSelection.rects.length > 0
+          )}
+          confirmDeleteSelection={confirmDeleteSelection}
+          onHighlight={(color) => {
+            onChangeColor(color);
+            onAddAnnotation(activeDoc.id, pendingSelection.pageNumber, pendingSelection.paragraphId, {
+              start: pendingSelection.start,
+              end: pendingSelection.end,
+              style: 'highlight',
+              color,
+              rects: pendingSelection.rects,
+              selectedText: pendingSelection.text,
+            });
+          }}
+          onUnderline={() => {
+            onAddAnnotation(activeDoc.id, pendingSelection.pageNumber, pendingSelection.paragraphId, {
+              start: pendingSelection.start,
+              end: pendingSelection.end,
+              style: 'underline',
+              color: 'blue',
+              rects: pendingSelection.rects,
+              selectedText: pendingSelection.text,
+            });
+          }}
+          onStrikeout={() => {
+            onAddAnnotation(activeDoc.id, pendingSelection.pageNumber, pendingSelection.paragraphId, {
+              start: pendingSelection.start,
+              end: pendingSelection.end,
+              style: 'strikeout',
+              color: 'rose',
+              rects: pendingSelection.rects,
+              selectedText: pendingSelection.text,
+            });
+          }}
+          onCreateNote={({ tags, color, autoFocusComment }) => {
+            onAddAnnotation(activeDoc.id, pendingSelection.pageNumber, pendingSelection.paragraphId, {
+              start: pendingSelection.start,
+              end: pendingSelection.end,
+              style: 'highlight',
+              color,
+              rects: pendingSelection.rects,
+              selectedText: pendingSelection.text,
+            });
+            onLinkExcerptToCanvas({
+              docId: activeDoc.id,
+              pageNumber: pendingSelection.pageNumber,
+              paragraphId: pendingSelection.paragraphId,
+              paragraphNumber: pendingSelection.paragraphNumber,
+              quote: pendingSelection.text,
+              citation: activeDoc.filename.replace(/\.pdf$/i, '').replace(/_/g, ' '),
+              sourceDocTitle: activeDoc.filename,
+              sourceRects: pendingSelection.rects,
+              sourceZoomPercent: zoomPercent,
+              highlightColor: color,
+              tags,
+              autoFocusComment,
+            });
+            setPendingSelection(null);
+            setConfirmDeleteSelection(false);
+          }}
+          onSendToResearchWorkspace={({ tags, color }) => {
+            onAddAnnotation(activeDoc.id, pendingSelection.pageNumber, pendingSelection.paragraphId, {
+              start: pendingSelection.start,
+              end: pendingSelection.end,
+              style: 'highlight',
+              color,
+              rects: pendingSelection.rects,
+              selectedText: pendingSelection.text,
+            });
+            onLinkExcerptToCanvas({
+              docId: activeDoc.id,
+              pageNumber: pendingSelection.pageNumber,
+              paragraphId: pendingSelection.paragraphId,
+              paragraphNumber: pendingSelection.paragraphNumber,
+              quote: pendingSelection.text,
+              citation: activeDoc.filename.replace(/\.pdf$/i, '').replace(/_/g, ' '),
+              sourceDocTitle: activeDoc.filename,
+              sourceRects: pendingSelection.rects,
+              sourceZoomPercent: zoomPercent,
+              highlightColor: color,
+              tags,
+              autoFocusComment: false,
+            });
+            setPendingSelection(null);
+            setConfirmDeleteSelection(false);
+          }}
+          onCopy={() => {
+            if (navigator.clipboard?.writeText) {
+              void navigator.clipboard.writeText(pendingSelection.text).catch(() => {});
+            }
+          }}
+          onEditText={handleStartEditSelectedText}
+          onRequestDeleteText={() => setConfirmDeleteSelection(true)}
+          onConfirmDeleteText={handleConfirmDeleteSelectedText}
+          onCancelDeleteText={() => setConfirmDeleteSelection(false)}
+          onDismiss={() => {
+            setPendingSelection(null);
+            setConfirmDeleteSelection(false);
+          }}
+        />
       )}
 
       {/* PDF Document Viewport */}
@@ -2770,6 +2887,8 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
               strokes={activeDoc.strokes}
               scrollRequest={pdfScrollRequest}
               focusedPageNumber={focusedPdfPage}
+              focusedSourceHighlight={focusedSourceHighlight}
+              linkedCardsByPage={linkedCardsByPage}
               isClippingRegion={isClippingRegion}
               onDocumentLoaded={handlePdfDocumentLoaded}
               onPdfDocReady={handlePdfDocReady}

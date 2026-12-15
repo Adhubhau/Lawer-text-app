@@ -8,6 +8,8 @@ import {
   DocumentCanvasPreferences,
   DocumentCanvasState,
   DocumentCanvasViewport,
+  PdfHighlightRect,
+  RightPaneMode,
 } from '../../types/workspace';
 import { Button } from '../ui/Button';
 import { IconButton } from '../ui/IconButton';
@@ -105,6 +107,8 @@ interface ResearchCanvasPanelProps {
   canvasState: DocumentCanvasState | null;
   showGridDots: boolean;
   focusedCardId: string | null;
+  rightPaneMode?: RightPaneMode;
+  onChangeRightPaneMode?: (mode: RightPaneMode) => void;
   className?: string;
   onUpdateCards: (cards: CanvasCard[], recordHistory?: boolean, docId?: string) => void;
   onAddNoteCard: (
@@ -123,7 +127,16 @@ interface ResearchCanvasPanelProps {
     selection: { selectedCardId?: string | null; selectedLinkId?: string | null }
   ) => void;
   onUpdatePreferences: (docId: string, prefs: Partial<DocumentCanvasPreferences>) => void;
-  onJumpToPdf: (docId: string, pageNumber: number, paragraphId: string) => void;
+  onJumpToPdf: (
+    docId: string,
+    pageNumber: number,
+    paragraphId: string,
+    options?: {
+      sourceRects?: PdfHighlightRect[];
+      sourceZoomPercent?: number;
+      cardId?: string;
+    }
+  ) => void;
 }
 
 interface CardRect {
@@ -217,6 +230,8 @@ export const ResearchCanvasPanel: React.FC<ResearchCanvasPanelProps> = ({
   canvasState,
   showGridDots,
   focusedCardId,
+  rightPaneMode,
+  onChangeRightPaneMode,
   className = '',
   onUpdateCards,
   onAddNoteCard,
@@ -635,6 +650,40 @@ export const ResearchCanvasPanel: React.FC<ResearchCanvasPanelProps> = ({
         </div>
 
         <div className="flex items-center gap-gutter-xs relative shrink-0">
+          {rightPaneMode && onChangeRightPaneMode && (
+            <div
+              role="tablist"
+              aria-label="Research workspace mode"
+              className="inline-flex items-center bg-surface-container-low border border-outline-variant rounded-sm p-0.5 mr-1"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={rightPaneMode === 'notes'}
+                onClick={() => onChangeRightPaneMode('notes')}
+                className={`px-2 h-7 rounded-sm font-label text-label-sm whitespace-nowrap cursor-pointer transition-colors ${
+                  rightPaneMode === 'notes'
+                    ? 'bg-surface-container-lowest text-primary shadow-xs border border-outline-variant/60'
+                    : 'text-on-surface-variant hover:text-primary'
+                }`}
+              >
+                Notes
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={rightPaneMode === 'canvas'}
+                onClick={() => onChangeRightPaneMode('canvas')}
+                className={`px-2 h-7 rounded-sm font-label text-label-sm whitespace-nowrap cursor-pointer transition-colors ${
+                  rightPaneMode === 'canvas'
+                    ? 'bg-surface-container-lowest text-primary shadow-xs border border-outline-variant/60'
+                    : 'text-on-surface-variant hover:text-primary'
+                }`}
+              >
+                Canvas
+              </button>
+            </div>
+          )}
           <div className="relative">
             <Button
               variant="primary"

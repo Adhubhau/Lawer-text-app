@@ -57,9 +57,9 @@ export const MobilePaneSwitcher: React.FC<MobilePaneSwitcherProps> = ({
           }`}
         >
           <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
-            space_dashboard
+            sticky_note_2
           </span>
-          <span>Canvas</span>
+          <span>Notes</span>
           <span className="font-mono text-mono-sm text-on-surface-variant tabular-nums">
             ({cardCount})
           </span>

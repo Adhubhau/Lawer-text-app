@@ -153,6 +153,42 @@ export interface CanvasCard {
   imageWidth?: number;
   /** Raster height in pixels of the captured PNG clip */
   imageHeight?: number;
+  /** Additive local-first Research Notes workspace metadata (persisted in Dexie v4; never alters Firestore schema) */
+  createdAt?: string;
+  /** Manual vertical list ordering index when user drags/reorders research notes */
+  noteOrder?: number;
+  /** User's editable research commentary separate from the quoted source excerpt */
+  comment?: string;
+  /** User-defined tags for filtering and organizing research notes */
+  tags?: string[];
+  /** Collapsed state of a vertical research note card */
+  collapsed?: boolean;
+  /** Optional custom card body height in pixels for vertical research note resizing */
+  cardHeight?: number;
+  /** Un-truncated original excerpt text copied from the PDF source */
+  sourceText?: string;
+  /** Source PDF document title / filename captured at note creation */
+  sourceDocTitle?: string;
+  /** Exact normalized 0-1 bounding boxes on the PDF page for precise source scroll & emphasis */
+  sourceRects?: PdfHighlightRect[];
+  /** Source PDF zoom percentage at capture time for restoring reading context */
+  sourceZoomPercent?: number;
+  /** Highlight color applied to the source passage */
+  highlightColor?: AnnotationColor;
+}
+
+export type SplitLayoutPreset = '70/30' | '60/40' | '50/50' | '40/60' | '30/70';
+
+export type RightPaneMode = 'notes' | 'canvas';
+
+export interface SourceJumpRequest {
+  docId: string;
+  pageNumber: number;
+  paragraphId: string;
+  sourceRects?: PdfHighlightRect[];
+  sourceZoomPercent?: number;
+  cardId?: string;
+  nonce: number;
 }
 
 export interface CanvasLink {
