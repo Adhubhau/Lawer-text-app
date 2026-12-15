@@ -20,6 +20,8 @@ export interface FirestoreErrorInfo {
   error: string;
   operationType: OperationType;
   path: string | null;
+  firebaseProjectId?: string | null;
+  databaseId?: string;
   authInfo: {
     userId?: string | null;
     email?: string | null;
@@ -204,10 +206,13 @@ export function handleFirestoreError(
   path: string | null
 ): never {
   const currentUser = auth?.currentUser;
+  const configSummary = getFirebaseConfigSummary();
   const errInfo: FirestoreErrorInfo = {
     error: sanitizeFirebaseMessage(
       error instanceof Error ? error.message : String(error)
     ),
+    firebaseProjectId: configSummary.projectId,
+    databaseId: configSummary.databaseId,
     authInfo: {
       userId: currentUser?.uid,
       email: currentUser?.email,

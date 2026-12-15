@@ -278,6 +278,11 @@
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
         },
+        "documentId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]*$"
+        },
         "cardType": {
           "type": "string",
           "enum": ["excerpt", "sticky", "editable_note"]
@@ -363,9 +368,9 @@
         "updatedAt"
       ]
     },
-    "WorkspaceLink": {
-      "title": "WorkspaceLink",
-      "description": "A visual connector edge linking two Research Canvas cards within a project.",
+    "DocumentCanvas": {
+      "title": "DocumentCanvas",
+      "description": "Independent Research Canvas viewport, preferences, and Drive file link bound 1-to-1 to a PDF document.",
       "type": "object",
       "properties": {
         "ownerId": {
@@ -379,6 +384,83 @@
           "minLength": 1,
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "canvasId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "documentId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "driveFileId": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "panX": {
+          "type": "number"
+        },
+        "panY": {
+          "type": "number"
+        },
+        "zoomPercent": {
+          "type": "integer"
+        },
+        "showGridDots": {
+          "type": "boolean"
+        },
+        "backgroundTone": {
+          "type": "string",
+          "enum": ["default", "warm", "plain"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "projectId",
+        "canvasId",
+        "documentId",
+        "panX",
+        "panY",
+        "zoomPercent",
+        "showGridDots",
+        "backgroundTone",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "WorkspaceLink": {
+      "title": "WorkspaceLink",
+      "description": "A visual connector edge linking two Research Canvas cards within a single PDF document's canvas.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "projectId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "documentId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]*$"
         },
         "fromCardId": {
           "type": "string",
@@ -433,17 +515,21 @@
       "schema": { "$ref": "#/entities/ProjectDocument" },
       "description": "PDF authorities attached to a project."
     },
+    "/projects/{projectId}/canvases/{documentId}": {
+      "schema": { "$ref": "#/entities/DocumentCanvas" },
+      "description": "Per-PDF independent Research Canvas viewport and preferences bound 1-to-1 to documentId."
+    },
     "/projects/{projectId}/annotations/{annotationId}": {
       "schema": { "$ref": "#/entities/DocumentAnnotation" },
       "description": "Text highlights, underlines, and strikeouts anchored to PDF paragraphs."
     },
     "/projects/{projectId}/notes/{noteId}": {
       "schema": { "$ref": "#/entities/ResearchNoteCard" },
-      "description": "Research Canvas cards (excerpts, sticky notes, and written submission notes)."
+      "description": "Research Canvas cards (excerpts, sticky notes, and written submission notes) scoped per PDF documentId."
     },
     "/projects/{projectId}/links/{linkId}": {
       "schema": { "$ref": "#/entities/WorkspaceLink" },
-      "description": "Connector links between Research Canvas cards."
+      "description": "Connector links between Research Canvas cards scoped per PDF documentId."
     }
   }
 }

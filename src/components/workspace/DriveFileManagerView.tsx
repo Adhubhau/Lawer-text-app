@@ -4,6 +4,7 @@ import { DriveListedFile, DriveTransferProgress } from '../../services/drive';
 import { triggerPdfBlobDownload } from '../../services/pdf/pdfExportService';
 import { extractPdfDocumentSummary } from '../../services/pdf/pdfjsRuntime';
 import { formatBytes, pdfStorageProvider } from '../../services/storage';
+import { findExistingDocumentByDriveId } from '../../services/workspace/documentCanvasUtils';
 import { LegalDocument, MatterWorkspace } from '../../types/workspace';
 import { Button } from '../ui/Button';
 
@@ -199,9 +200,10 @@ export const DriveFileManagerView: React.FC<DriveFileManagerViewProps> = ({
       return;
     }
 
-    // If this Drive file is already tracked in the workspace, focus/reopen it directly
-    const existing = workspaceDocByDriveId.get(file.id);
-    if (existing && existing.doc.driveFileId === file.id) {
+    // If this Drive file (original or tracked edited version) already belongs to a workspace document,
+    // reopen/focus it directly so its existing independent canvas is restored without duplication.
+    const existing = findExistingDocumentByDriveId(matter, file.id) ?? workspaceDocByDriveId.get(file.id);
+    if (existing) {
       if (existing.isClosed) {
         onReopenDocument(existing.doc.id);
       } else {

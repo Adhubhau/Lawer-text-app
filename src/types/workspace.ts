@@ -98,6 +98,8 @@ export type CardTagTone = 'blue' | 'emerald' | 'rose' | 'amber' | 'neutral';
 
 export interface CanvasCard {
   id: string;
+  /** Stable owning PDF document ID for strict 1-to-1 per-PDF canvas isolation */
+  documentId?: string;
   type: CanvasCardType;
   x: number;
   y: number;
@@ -120,10 +122,38 @@ export interface CanvasCard {
 
 export interface CanvasLink {
   id: string;
+  /** Stable owning PDF document ID for strict 1-to-1 per-PDF canvas isolation */
+  documentId?: string;
   fromCardId: string;
   toCardId: string;
   color: 'blue' | 'neutral';
   dashed?: boolean;
+}
+
+export interface DocumentCanvasViewport {
+  x: number;
+  y: number;
+  zoomPercent: number;
+}
+
+export interface DocumentCanvasPreferences {
+  showGridDots?: boolean;
+  backgroundTone?: 'default' | 'warm' | 'plain';
+}
+
+export interface DocumentCanvasState {
+  /** Stable deterministic ID derived from documentId (e.g., canvas_<documentId>) */
+  canvasId: string;
+  documentId: string;
+  /** Linked Google Drive file ID (when the PDF is synced to Google Drive) */
+  driveFileId?: string;
+  cards: CanvasCard[];
+  links: CanvasLink[];
+  viewport: DocumentCanvasViewport;
+  selectedCardId?: string | null;
+  selectedLinkId?: string | null;
+  preferences?: DocumentCanvasPreferences;
+  updatedAt: string;
 }
 
 export interface WorkspaceSettings {
@@ -141,6 +171,15 @@ export interface MatterWorkspace {
   documents: LegalDocument[];
   closedDocuments?: LegalDocument[];
   activeDocId: string;
+  /** Active PDF document's canvas cards (strictly mirrored from canvasesByDocId[activeDocId]) */
   cards: CanvasCard[];
+  /** Active PDF document's canvas links (strictly mirrored from canvasesByDocId[activeDocId]) */
   links: CanvasLink[];
+  /** Strict 1-to-1 per-PDF independent canvas state keyed by documentId */
+  canvasesByDocId: Record<string, DocumentCanvasState>;
+  /** Unassigned legacy shared canvas items preserved safely when multi-PDF migration is ambiguous */
+  legacySharedCanvas?: {
+    cards: CanvasCard[];
+    links: CanvasLink[];
+  };
 }

@@ -78,7 +78,8 @@ export async function detectScannedPagesInDocument(
       if (analysis.isScanned) {
         scanned.push(p);
       }
-      page.cleanup();
+      // Do not call page.cleanup() here: pdfDoc is shared with the live PDF.js viewer
+      // and cleaning up an actively rendering page can blank or abort viewer canvas draws.
     } catch {
       // Skip page on inspection error
     }
@@ -112,46 +113,54 @@ export async function runOcrOnPdfPage(
   canvas.width = Math.max(1, Math.floor(viewport.width));
   canvas.height = Math.max(1, Math.floor(viewport.height));
 
-  const ctx = canvas.getContext('2d', { alpha: false });
-  if (!ctx) {
-    throw new Error('Unable to create offscreen 2D canvas for OCR.');
-  }
-
-  ctx.fillStyle = '#FFFFFF';
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-  const renderTask = page.render({
-    canvas,
-    canvasContext: ctx,
-    viewport,
-  });
-  await renderTask.promise;
-  page.cleanup();
-
-  onProgress?.({
-    stage: `Loading OCR engine (${language})...`,
-    percent: 15,
-  });
-
-  const worker = await createWorker(language, 1, {
-    logger: (msg) => {
-      if (msg.status === 'loading tesseract core') {
-        onProgress?.({ stage: 'Loading OCR WebAssembly core...', percent: 20 });
-      } else if (msg.status === 'loading language traineddata') {
-        onProgress?.({
-          stage: `Downloading ${language} OCR language model...`,
-          percent: 25 + Math.round((msg.progress || 0) * 30),
-        });
-      } else if (msg.status === 'recognizing text') {
-        onProgress?.({
-          stage: `Recognizing text on page ${pageNumber}...`,
-          percent: 55 + Math.round((msg.progress || 0) * 42),
-        });
-      }
-    },
-  });
+  let worker: Awaited<ReturnType<typeof createWorker>> | null = null;
 
   try {
+    const ctx = canvas.getContext('2d', { alpha: false });
+    if (!ctx) {
+      throw new Error('Unable to create offscreen 2D canvas for OCR.');
+    }
+
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    const renderTask = page.render({
+      canvas,
+      canvasContext: ctx,
+      viewport,
+    });
+    await renderTask.promise;
+
+    onProgress?.({
+      stage: `Loading OCR engine (${language})...`,
+      percent: 15,
+    });
+
+    try {
+      worker = await createWorker(language, 1, {
+        logger: (msg) => {
+          if (msg.status === 'loading tesseract core') {
+            onProgress?.({ stage: 'Loading OCR WebAssembly core...', percent: 20 });
+          } else if (msg.status === 'loading language traineddata') {
+            onProgress?.({
+              stage: `Downloading ${language} OCR language model...`,
+              percent: 25 + Math.round((msg.progress || 0) * 30),
+            });
+          } else if (msg.status === 'recognizing text') {
+            onProgress?.({
+              stage: `Recognizing text on page ${pageNumber}...`,
+              percent: 55 + Math.round((msg.progress || 0) * 42),
+            });
+          }
+        },
+      });
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      throw new Error(
+        `Unable to initialize OCR language model (${language}). Please check your internet connection and retry. (${detail})`
+      );
+    }
+
     const result = await worker.recognize(canvas, {}, { blocks: true });
     const imgWidth = Math.max(1, canvas.width);
     const imgHeight = Math.max(1, canvas.height);
@@ -197,7 +206,9 @@ export async function runOcrOnPdfPage(
 
     return blocks;
   } finally {
-    await worker.terminate().catch(() => {});
+    if (worker) {
+      await worker.terminate().catch(() => {});
+    }
     canvas.width = 0;
     canvas.height = 0;
   }

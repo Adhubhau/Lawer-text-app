@@ -262,6 +262,8 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
   );
   const activeDocRef = useRef<LegalDocument | undefined>(activeDoc);
   activeDocRef.current = activeDoc;
+  const activeUserIdRef = useRef<string | null>(userId);
+  activeUserIdRef.current = userId;
 
   const [zoomPercent, setZoomPercent] = useState(110);
   const [fitToWidth, setFitToWidth] = useState(true);
@@ -351,6 +353,13 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
   const fetchAndCacheFromDrive = useCallback(
     async (doc: LegalDocument, interactive: boolean) => {
       if (!userId || !doc.driveFileId) return;
+      const targetUid = userId;
+      const isStillActive = () =>
+        activeUserIdRef.current === targetUid && activeDocRef.current?.id === doc.id;
+
+      onUpdateDocumentCloudMetadata?.(doc.id, {
+        cloudSyncStatus: 'downloading',
+      });
       setLocalPdfState('downloading_drive');
       setLocalPdfError(null);
       setDriveStatusError(null);
@@ -365,11 +374,17 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
         const downloadedBlob = await googleDrive.downloadPdfFromDriveWithAuth(doc.driveFileId, {
           interactive,
           expectedSizeBytes: doc.fileSize,
-          onProgress: (p) => setDriveTransferProgress(p),
+          onProgress: (p) => {
+            if (isStillActive()) {
+              setDriveTransferProgress(p);
+            }
+          },
         });
 
+        if (activeUserIdRef.current !== targetUid) return;
+
         const cached = await pdfStorageProvider.savePdfBlob(
-          userId,
+          targetUid,
           projectId,
           doc.id,
           doc.filename,
@@ -388,7 +403,7 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
           // PDF.js viewer will still open the validated blob directly
         }
 
-        loadedPdfDocKeyRef.current = `${userId}:${doc.id}:${cached.storagePath}`;
+        if (activeUserIdRef.current !== targetUid) return;
 
         onUpdateDocumentCloudMetadata?.(doc.id, {
           storagePath: cached.storagePath,
@@ -398,6 +413,9 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
           cloudSyncStatus: 'cloud_saved',
         });
 
+        if (!isStillActive()) return;
+
+        loadedPdfDocKeyRef.current = `${targetUid}:${doc.id}:${cached.storagePath}`;
         setLocalPdfBlob(downloadedBlob);
         setLocalPdfState('ready');
         setViewOriginalPdf(true);
@@ -405,13 +423,21 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
       } catch (err) {
         const message =
           err instanceof Error ? err.message : 'Unable to download PDF from Google Drive.';
+        if (activeUserIdRef.current === targetUid) {
+          onUpdateDocumentCloudMetadata?.(doc.id, {
+            cloudSyncStatus: 'cloud_saved',
+          });
+        }
+        if (!isStillActive()) return;
         loadedPdfDocKeyRef.current = null;
         setLocalPdfBlob(null);
         setViewOriginalPdf(false);
         setLocalPdfState('needs_drive_auth');
         setLocalPdfError(message);
       } finally {
-        setDriveTransferProgress(null);
+        if (isStillActive()) {
+          setDriveTransferProgress(null);
+        }
       }
     },
     [userId, projectId, googleDrive.downloadPdfFromDriveWithAuth, onUpdateDocumentCloudMetadata]
@@ -514,10 +540,16 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
 
   const handleSyncActivePdfToDrive = async () => {
     if (!activeDoc || !localPdfBlob || !userId) return;
+    const targetDocId = activeDoc.id;
+    const targetFilename = activeDoc.filename;
+    const targetUid = userId;
+    const isSameDocActive = () =>
+      activeUserIdRef.current === targetUid && activeDocRef.current?.id === targetDocId;
+
     setDriveSyncing(true);
     setDriveStatusError(null);
     setDriveStatusNotice(null);
-    onUpdateDocumentCloudMetadata?.(activeDoc.id, {
+    onUpdateDocumentCloudMetadata?.(targetDocId, {
       cloudSyncStatus: 'uploading',
     });
     setDriveTransferProgress({
@@ -528,18 +560,24 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
     });
 
     try {
-      const uploaded = await googleDrive.uploadPdfToDrive(localPdfBlob, activeDoc.filename, {
+      const uploaded = await googleDrive.uploadPdfToDrive(localPdfBlob, targetFilename, {
         interactive: true,
-        description: `Lawyer Text Original PDF (${activeDoc.filename})`,
+        description: `Lawyer Text Original PDF (${targetFilename})`,
         appProperties: {
-          lawyerTextDocId: activeDoc.id,
+          lawyerTextDocId: targetDocId,
           lawyerTextProjectId: projectId,
           lawyerTextKind: 'original',
         },
-        onProgress: (p) => setDriveTransferProgress(p),
+        onProgress: (p) => {
+          if (isSameDocActive()) {
+            setDriveTransferProgress(p);
+          }
+        },
       });
 
-      onUpdateDocumentCloudMetadata?.(activeDoc.id, {
+      if (activeUserIdRef.current !== targetUid) return;
+
+      onUpdateDocumentCloudMetadata?.(targetDocId, {
         driveFileId: uploaded.id,
         driveFolderId: uploaded.folderId,
         fileSize: uploaded.size || localPdfBlob.size,
@@ -548,20 +586,28 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
         uploadedAt: uploaded.modifiedTime || new Date().toISOString(),
         cloudSyncStatus: 'cloud_saved',
       });
-      setDriveStatusNotice(
-        `Cloud Saved & verified in Google Drive (${googleDrive.folderName} · ${activeDoc.filename}).`
-      );
+      if (isSameDocActive()) {
+        setDriveStatusNotice(
+          `Cloud Saved & verified in Google Drive (${googleDrive.folderName} · ${targetFilename}).`
+        );
+      }
     } catch (err) {
-      onUpdateDocumentCloudMetadata?.(activeDoc.id, {
-        uploadStatus: 'sync_failed',
-        cloudSyncStatus: 'error',
-      });
-      setDriveStatusError(
-        err instanceof Error ? err.message : 'Unable to upload PDF to Google Drive.'
-      );
+      if (activeUserIdRef.current === targetUid) {
+        onUpdateDocumentCloudMetadata?.(targetDocId, {
+          uploadStatus: 'sync_failed',
+          cloudSyncStatus: 'error',
+        });
+      }
+      if (isSameDocActive()) {
+        setDriveStatusError(
+          err instanceof Error ? err.message : 'Unable to upload PDF to Google Drive.'
+        );
+      }
     } finally {
       setDriveSyncing(false);
-      setDriveTransferProgress(null);
+      if (isSameDocActive()) {
+        setDriveTransferProgress(null);
+      }
     }
   };
 
@@ -571,9 +617,17 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
     interactive: boolean
   ) => {
     if (!activeDoc || !userId) return;
+    const targetDocId = activeDoc.id;
+    const targetFilename = activeDoc.filename;
+    const targetUid = userId;
+    const existingEditedIds = activeDoc.editedDriveFileIds ?? [];
+    const existingFolderId = activeDoc.driveFolderId;
+    const existingDriveFileId = activeDoc.driveFileId;
     const nextVersion = (activeDoc.editedVersionCount ?? 0) + 1;
-    const cleanStem = activeDoc.filename.replace(/\.pdf$/i, '');
+    const cleanStem = targetFilename.replace(/\.pdf$/i, '');
     const versionFilename = `${cleanStem}_edited_v${nextVersion}.pdf`;
+    const isSameDocActive = () =>
+      activeUserIdRef.current === targetUid && activeDocRef.current?.id === targetDocId;
 
     setDriveSyncing(true);
     setDriveStatusError(null);
@@ -587,38 +641,50 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
     try {
       const uploaded = await googleDrive.uploadPdfToDrive(editedBlob, versionFilename, {
         interactive,
-        description: `Edited version v${nextVersion} of ${activeDoc.filename} (original preserved)`,
+        description: `Edited version v${nextVersion} of ${targetFilename} (original preserved)`,
         appProperties: {
-          lawyerTextDocId: activeDoc.id,
+          lawyerTextDocId: targetDocId,
           lawyerTextProjectId: projectId,
           lawyerTextKind: 'edited_version',
           lawyerTextVersion: String(nextVersion),
-          lawyerTextOriginalDriveFileId: activeDoc.driveFileId ?? '',
+          lawyerTextOriginalDriveFileId: existingDriveFileId ?? '',
         },
-        onProgress: (p) => setDriveTransferProgress(p),
+        onProgress: (p) => {
+          if (isSameDocActive()) {
+            setDriveTransferProgress(p);
+          }
+        },
       });
 
-      onUpdateDocumentCloudMetadata?.(activeDoc.id, {
+      if (activeUserIdRef.current !== targetUid) return;
+
+      onUpdateDocumentCloudMetadata?.(targetDocId, {
         editedDriveFileId: uploaded.id,
-        editedDriveFileIds: [...(activeDoc.editedDriveFileIds ?? []), uploaded.id],
+        editedDriveFileIds: [...existingEditedIds, uploaded.id],
         editedFilename: uploaded.name || baseEditedFilename || versionFilename,
         editedVersionCount: nextVersion,
         editedUpdatedAt: uploaded.modifiedTime || new Date().toISOString(),
-        driveFolderId: activeDoc.driveFolderId || uploaded.folderId,
+        driveFolderId: existingFolderId || uploaded.folderId,
       });
 
-      setDriveStatusNotice(
-        `Uploaded & verified edited version v${nextVersion} (${versionFilename}) in Google Drive. Original PDF preserved unchanged.`
-      );
+      if (isSameDocActive()) {
+        setDriveStatusNotice(
+          `Uploaded & verified edited version v${nextVersion} (${versionFilename}) in Google Drive. Original PDF preserved unchanged.`
+        );
+      }
     } catch (err) {
-      setDriveStatusError(
-        err instanceof Error
-          ? `Saved locally, but Google Drive version upload failed: ${err.message}`
-          : 'Saved locally, but unable to upload edited version to Google Drive.'
-      );
+      if (isSameDocActive()) {
+        setDriveStatusError(
+          err instanceof Error
+            ? `Saved locally, but Google Drive version upload failed: ${err.message}`
+            : 'Saved locally, but unable to upload edited version to Google Drive.'
+        );
+      }
     } finally {
       setDriveSyncing(false);
-      setDriveTransferProgress(null);
+      if (isSameDocActive()) {
+        setDriveTransferProgress(null);
+      }
     }
   };
 
@@ -635,27 +701,43 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
 
   const handleDownloadLatestEditedFromDrive = async () => {
     if (!activeDoc?.editedDriveFileId) return;
+    const targetDocId = activeDoc.id;
+    const targetUid = userId;
+    const downloadName =
+      activeDoc.editedFilename ||
+      `${activeDoc.filename.replace(/\.pdf$/i, '')}_edited_v${activeDoc.editedVersionCount ?? 1}.pdf`;
+    const isSameDocActive = () =>
+      activeUserIdRef.current === targetUid && activeDocRef.current?.id === targetDocId;
+
     setDownloadingEditedFromDrive(true);
     setDriveStatusError(null);
     try {
       const blob = await googleDrive.downloadPdfFromDriveWithAuth(activeDoc.editedDriveFileId, {
         interactive: true,
-        onProgress: (p) => setDriveTransferProgress(p),
+        onProgress: (p) => {
+          if (isSameDocActive()) {
+            setDriveTransferProgress(p);
+          }
+        },
       });
-      const downloadName =
-        activeDoc.editedFilename ||
-        `${activeDoc.filename.replace(/\.pdf$/i, '')}_edited_v${activeDoc.editedVersionCount ?? 1}.pdf`;
+      if (activeUserIdRef.current !== targetUid) return;
       triggerPdfBlobDownload(blob, downloadName);
-      setDriveStatusNotice(`Downloaded ${downloadName} from Google Drive.`);
+      if (isSameDocActive()) {
+        setDriveStatusNotice(`Downloaded ${downloadName} from Google Drive.`);
+      }
     } catch (err) {
-      setDriveStatusError(
-        err instanceof Error
-          ? err.message
-          : 'Unable to download edited version from Google Drive.'
-      );
+      if (isSameDocActive()) {
+        setDriveStatusError(
+          err instanceof Error
+            ? err.message
+            : 'Unable to download edited version from Google Drive.'
+        );
+      }
     } finally {
       setDownloadingEditedFromDrive(false);
-      setDriveTransferProgress(null);
+      if (isSameDocActive()) {
+        setDriveTransferProgress(null);
+      }
     }
   };
 
@@ -663,22 +745,36 @@ export const PdfReaderPanel: React.FC<PdfReaderPanelProps> = ({
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file || !userId || !activeDoc) return;
+    const targetUid = userId;
+    const targetDocId = activeDoc.id;
+    const isSameDocActive = () =>
+      activeUserIdRef.current === targetUid && activeDocRef.current?.id === targetDocId;
 
     setReattachingPdf(true);
     setLocalPdfError(null);
     try {
-      const summary = await extractPdfDocumentSummary(file, activeDoc.id, {
+      const summary = await extractPdfDocumentSummary(file, targetDocId, {
         filename: file.name,
       });
-      const stored = await pdfStorageProvider.savePdf(userId, projectId, activeDoc.id, file);
-      onAttachLocalPdf?.(activeDoc.id, stored.storagePath, summary.totalPages, summary.pages);
-      setLocalPdfBlob(file);
-      setLocalPdfState('ready');
-      setViewOriginalPdf(true);
+      if (activeUserIdRef.current !== targetUid) return;
+      const stored = await pdfStorageProvider.savePdf(targetUid, projectId, targetDocId, file);
+      if (activeUserIdRef.current !== targetUid) return;
+
+      if (isSameDocActive()) {
+        loadedPdfDocKeyRef.current = `${targetUid}:${targetDocId}:${stored.storagePath}`;
+      }
+      onAttachLocalPdf?.(targetDocId, stored.storagePath, summary.totalPages, summary.pages);
+      if (isSameDocActive()) {
+        setLocalPdfBlob(file);
+        setLocalPdfState('ready');
+        setViewOriginalPdf(true);
+      }
     } catch (err) {
-      setLocalPdfError(
-        err instanceof Error ? err.message : 'Unable to save PDF locally on this device.'
-      );
+      if (isSameDocActive()) {
+        setLocalPdfError(
+          err instanceof Error ? err.message : 'Unable to save PDF locally on this device.'
+        );
+      }
     } finally {
       setReattachingPdf(false);
     }

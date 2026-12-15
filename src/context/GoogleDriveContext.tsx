@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import {
   clearCachedDriveFolders,
   clearInMemoryDriveToken,
@@ -99,8 +99,15 @@ export const GoogleDriveProvider: React.FC<{ children: React.ReactNode }> = ({ c
   const [driveFilesError, setDriveFilesError] = useState<string | null>(null);
   const [driveFilesNextPageToken, setDriveFilesNextPageToken] = useState<string | null>(null);
 
+  const activeUidRef = useRef<string | null>(firebaseUid);
+  const driveFilesRef = useRef<DriveListedFile[]>(driveFiles);
+  const driveFilesReqSeqRef = useRef<number>(0);
+  activeUidRef.current = firebaseUid;
+  driveFilesRef.current = driveFiles;
+
   // Clear in-memory Drive token, folder cache & listed files whenever Firebase user logs out or switches
   useEffect(() => {
+    driveFilesReqSeqRef.current += 1;
     clearInMemoryDriveToken();
     clearCachedDriveFolders();
     setExpiresAtMs(null);
@@ -222,26 +229,36 @@ export const GoogleDriveProvider: React.FC<{ children: React.ReactNode }> = ({ c
       token: string,
       options?: { searchQuery?: string; onlyLawyerTextFolder?: boolean }
     ): Promise<DriveListedFile[]> => {
+      const reqSeq = ++driveFilesReqSeqRef.current;
+      const targetUid = firebaseUid;
       setDriveFilesLoading(true);
       setDriveFilesError(null);
       try {
         const page = await listLawyerTextDriveFiles(token, {
-          userId: firebaseUid ?? undefined,
+          userId: targetUid ?? undefined,
           pageSize: 25,
           searchQuery: options?.searchQuery,
           onlyLawyerTextFolder: options?.onlyLawyerTextFolder,
         });
+        if (driveFilesReqSeqRef.current !== reqSeq || activeUidRef.current !== targetUid) {
+          return page.files;
+        }
         setDriveFiles(page.files);
         setDriveFilesNextPageToken(page.nextPageToken);
         setDriveFilesError(null);
         return page.files;
       } catch (err) {
+        if (driveFilesReqSeqRef.current !== reqSeq || activeUidRef.current !== targetUid) {
+          return [];
+        }
         const msg =
           err instanceof Error ? err.message : 'Unable to load files from Google Drive.';
         setDriveFilesError(msg);
         return handleDriveFailure(err);
       } finally {
-        setDriveFilesLoading(false);
+        if (driveFilesReqSeqRef.current === reqSeq && activeUidRef.current === targetUid) {
+          setDriveFilesLoading(false);
+        }
       }
     },
     [firebaseUid, handleDriveFailure]
@@ -275,36 +292,44 @@ export const GoogleDriveProvider: React.FC<{ children: React.ReactNode }> = ({ c
       searchQuery?: string;
       onlyLawyerTextFolder?: boolean;
     }): Promise<DriveListedFile[]> => {
-      if (!driveFilesNextPageToken) return driveFiles;
+      if (!driveFilesNextPageToken || driveFilesLoadingMore) return driveFilesRef.current;
+      const reqSeq = driveFilesReqSeqRef.current;
+      const targetUid = firebaseUid;
       setDriveFilesLoadingMore(true);
       setDriveFilesError(null);
       try {
         const token = await ensureAccessToken({ interactive: false });
         const page = await listLawyerTextDriveFiles(token, {
-          userId: firebaseUid ?? undefined,
+          userId: targetUid ?? undefined,
           pageSize: 25,
           pageToken: driveFilesNextPageToken,
           searchQuery: options?.searchQuery,
           onlyLawyerTextFolder: options?.onlyLawyerTextFolder,
         });
-        let combined: DriveListedFile[] = [];
-        setDriveFiles((prev) => {
-          const seen = new Set(prev.map((f) => f.id));
-          combined = [...prev, ...page.files.filter((f) => !seen.has(f.id))];
-          return combined;
-        });
+        if (driveFilesReqSeqRef.current !== reqSeq || activeUidRef.current !== targetUid) {
+          return driveFilesRef.current;
+        }
+        const prevList = driveFilesRef.current;
+        const seen = new Set(prevList.map((f) => f.id));
+        const combined = [...prevList, ...page.files.filter((f) => !seen.has(f.id))];
+        setDriveFiles(combined);
         setDriveFilesNextPageToken(page.nextPageToken);
         return combined;
       } catch (err) {
+        if (driveFilesReqSeqRef.current !== reqSeq || activeUidRef.current !== targetUid) {
+          return driveFilesRef.current;
+        }
         const msg =
           err instanceof Error ? err.message : 'Unable to load more files from Google Drive.';
         setDriveFilesError(msg);
         return handleDriveFailure(err);
       } finally {
-        setDriveFilesLoadingMore(false);
+        if (driveFilesReqSeqRef.current === reqSeq && activeUidRef.current === targetUid) {
+          setDriveFilesLoadingMore(false);
+        }
       }
     },
-    [driveFiles, driveFilesNextPageToken, ensureAccessToken, firebaseUid, handleDriveFailure]
+    [driveFilesLoadingMore, driveFilesNextPageToken, ensureAccessToken, firebaseUid, handleDriveFailure]
   );
 
   const connectDrive = useCallback(

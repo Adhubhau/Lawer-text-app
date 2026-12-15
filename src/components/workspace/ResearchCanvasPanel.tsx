@@ -1,21 +1,44 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { CanvasCard, CanvasLink, CardTagTone } from '../../types/workspace';
+import { DEFAULT_CANVAS_VIEWPORT } from '../../services/workspace/documentCanvasUtils';
+import {
+  CanvasCard,
+  CanvasLink,
+  CardTagTone,
+  DocumentCanvasPreferences,
+  DocumentCanvasState,
+  DocumentCanvasViewport,
+} from '../../types/workspace';
 import { Button } from '../ui/Button';
 import { IconButton } from '../ui/IconButton';
 import { WorkspaceCard } from '../ui/WorkspaceCard';
 
+const EMPTY_CARDS: CanvasCard[] = [];
+const EMPTY_LINKS: CanvasLink[] = [];
+
 interface ResearchCanvasPanelProps {
-  cards: CanvasCard[];
-  links: CanvasLink[];
+  activeDocId: string;
+  activeDocFilename?: string;
+  canvasState: DocumentCanvasState | null;
   showGridDots: boolean;
   focusedCardId: string | null;
   className?: string;
-  onUpdateCards: (cards: CanvasCard[], recordHistory?: boolean) => void;
-  onAddNoteCard: (type: 'sticky' | 'editable_note', x: number, y: number) => string;
-  onDeleteCard: (cardId: string) => void;
-  onAddLink: (fromCardId: string, toCardId: string) => void;
-  onRemoveLink: (linkId: string) => void;
-  onToggleLinkStyle: (linkId: string) => void;
+  onUpdateCards: (cards: CanvasCard[], recordHistory?: boolean, docId?: string) => void;
+  onAddNoteCard: (
+    type: 'sticky' | 'editable_note',
+    x: number,
+    y: number,
+    docId?: string
+  ) => string;
+  onDeleteCard: (cardId: string, docId?: string) => void;
+  onAddLink: (fromCardId: string, toCardId: string, docId?: string) => void;
+  onRemoveLink: (linkId: string, docId?: string) => void;
+  onToggleLinkStyle: (linkId: string, docId?: string) => void;
+  onUpdateViewport: (docId: string, viewport: Partial<DocumentCanvasViewport>) => void;
+  onUpdateSelection: (
+    docId: string,
+    selection: { selectedCardId?: string | null; selectedLinkId?: string | null }
+  ) => void;
+  onUpdatePreferences: (docId: string, prefs: Partial<DocumentCanvasPreferences>) => void;
   onJumpToPdf: (docId: string, pageNumber: number, paragraphId: string) => void;
 }
 
@@ -104,8 +127,9 @@ const BADGE_CLASSES: Record<CardTagTone, string> = {
 };
 
 export const ResearchCanvasPanel: React.FC<ResearchCanvasPanelProps> = ({
-  cards,
-  links,
+  activeDocId,
+  activeDocFilename,
+  canvasState,
   showGridDots,
   focusedCardId,
   className = '',
@@ -115,16 +139,30 @@ export const ResearchCanvasPanel: React.FC<ResearchCanvasPanelProps> = ({
   onAddLink,
   onRemoveLink,
   onToggleLinkStyle,
+  onUpdateViewport,
+  onUpdateSelection,
+  onUpdatePreferences,
   onJumpToPdf,
 }) => {
-  const [zoomPercent, setZoomPercent] = useState(85);
-  const [pan, setPan] = useState({ x: 12, y: 12 });
+  const cards = canvasState?.cards ?? EMPTY_CARDS;
+  const links = canvasState?.links ?? EMPTY_LINKS;
+  const hasActiveDocument = Boolean(activeDocId && canvasState);
+  const effectiveShowGridDots = canvasState?.preferences?.showGridDots ?? showGridDots;
+  const backgroundTone = canvasState?.preferences?.backgroundTone ?? 'default';
+
+  const initialViewport = canvasState?.viewport ?? DEFAULT_CANVAS_VIEWPORT;
+  const [zoomPercent, setZoomPercent] = useState(initialViewport.zoomPercent);
+  const [pan, setPan] = useState({ x: initialViewport.x, y: initialViewport.y });
   const [canvasMode, setCanvasMode] = useState<'select' | 'connect' | 'pan'>('select');
   const [connectSourceId, setConnectSourceId] = useState<string | null>(null);
   const [editingCardId, setEditingCardId] = useState<string | null>(null);
-  const [selectedCardId, setSelectedCardId] = useState<string | null>(null);
+  const [selectedCardId, setSelectedCardId] = useState<string | null>(
+    canvasState?.selectedCardId ?? null
+  );
   const [hoveredLinkId, setHoveredLinkId] = useState<string | null>(null);
-  const [selectedLinkId, setSelectedLinkId] = useState<string | null>(null);
+  const [selectedLinkId, setSelectedLinkId] = useState<string | null>(
+    canvasState?.selectedLinkId ?? null
+  );
   const [showAddMenu, setShowAddMenu] = useState(false);
 
   const [cardRects, setCardRects] = useState<Record<string, CardRect>>({});
@@ -133,8 +171,23 @@ export const ResearchCanvasPanel: React.FC<ResearchCanvasPanelProps> = ({
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const cardsRef = useRef<CanvasCard[]>(cards);
   cardsRef.current = cards;
+  const activeDocIdRef = useRef<string>(activeDocId);
+  activeDocIdRef.current = activeDocId;
+  const prevDocIdRef = useRef<string>(activeDocId);
+  const liveViewportRef = useRef<{
+    docId: string;
+    x: number;
+    y: number;
+    zoomPercent: number;
+  }>({
+    docId: activeDocId,
+    x: initialViewport.x,
+    y: initialViewport.y,
+    zoomPercent: initialViewport.zoomPercent,
+  });
 
   const dragStateRef = useRef<{
+    docId: string;
     type: 'card' | 'pan';
     cardId?: string;
     startClientX: number;
@@ -147,6 +200,113 @@ export const ResearchCanvasPanel: React.FC<ResearchCanvasPanelProps> = ({
   const scale = zoomPercent / 100;
   const scaleRef = useRef<number>(scale);
   scaleRef.current = scale;
+
+  // On PDF tab switch: flush previous PDF's viewport, cancel in-flight drags,
+  // and immediately restore the selected PDF's saved viewport, selection, and tools.
+  useEffect(() => {
+    const previousDocId = prevDocIdRef.current;
+    if (previousDocId !== activeDocId) {
+      dragStateRef.current = null;
+      if (previousDocId && liveViewportRef.current.docId === previousDocId) {
+        onUpdateViewport(previousDocId, {
+          x: liveViewportRef.current.x,
+          y: liveViewportRef.current.y,
+          zoomPercent: liveViewportRef.current.zoomPercent,
+        });
+      }
+      prevDocIdRef.current = activeDocId;
+      const nextViewport = canvasState?.viewport ?? DEFAULT_CANVAS_VIEWPORT;
+      setZoomPercent(nextViewport.zoomPercent);
+      setPan({ x: nextViewport.x, y: nextViewport.y });
+      liveViewportRef.current = {
+        docId: activeDocId,
+        x: nextViewport.x,
+        y: nextViewport.y,
+        zoomPercent: nextViewport.zoomPercent,
+      };
+      setSelectedCardId(canvasState?.selectedCardId ?? null);
+      setSelectedLinkId(canvasState?.selectedLinkId ?? null);
+      setEditingCardId(null);
+      setConnectSourceId(null);
+      setHoveredLinkId(null);
+      setShowAddMenu(false);
+      setCanvasMode('select');
+      cardRefs.current = {};
+      cardRectsRef.current = {};
+      setCardRects({});
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeDocId]);
+
+  // Sync external viewport updates (e.g., async hydration from Firestore/IndexedDB) when not dragging
+  const savedViewportX = canvasState?.viewport.x;
+  const savedViewportY = canvasState?.viewport.y;
+  const savedViewportZoom = canvasState?.viewport.zoomPercent;
+  useEffect(() => {
+    if (!activeDocId || dragStateRef.current) return;
+    if (
+      typeof savedViewportX !== 'number' ||
+      typeof savedViewportY !== 'number' ||
+      typeof savedViewportZoom !== 'number'
+    ) {
+      return;
+    }
+    if (
+      liveViewportRef.current.docId !== activeDocId ||
+      (liveViewportRef.current.x !== savedViewportX &&
+        liveViewportRef.current.y !== savedViewportY &&
+        liveViewportRef.current.zoomPercent !== savedViewportZoom)
+    ) {
+      setPan({ x: savedViewportX, y: savedViewportY });
+      setZoomPercent(savedViewportZoom);
+      liveViewportRef.current = {
+        docId: activeDocId,
+        x: savedViewportX,
+        y: savedViewportY,
+        zoomPercent: savedViewportZoom,
+      };
+    }
+  }, [activeDocId, savedViewportX, savedViewportY, savedViewportZoom]);
+
+  const commitViewport = useCallback(
+    (nextX: number, nextY: number, nextZoom: number) => {
+      const targetDocId = activeDocIdRef.current;
+      const roundedX = Math.round(nextX);
+      const roundedY = Math.round(nextY);
+      const clampedZoom = Math.max(40, Math.min(150, Math.round(nextZoom)));
+      setPan({ x: roundedX, y: roundedY });
+      setZoomPercent(clampedZoom);
+      liveViewportRef.current = {
+        docId: targetDocId,
+        x: roundedX,
+        y: roundedY,
+        zoomPercent: clampedZoom,
+      };
+      if (targetDocId) {
+        onUpdateViewport(targetDocId, {
+          x: roundedX,
+          y: roundedY,
+          zoomPercent: clampedZoom,
+        });
+      }
+    },
+    [onUpdateViewport]
+  );
+
+  const commitSelection = useCallback(
+    (nextCardId: string | null, nextLinkId: string | null) => {
+      setSelectedCardId(nextCardId);
+      setSelectedLinkId(nextLinkId);
+      const targetDocId = activeDocIdRef.current;
+      if (targetDocId) {
+        onUpdateSelection(targetDocId, {
+          selectedCardId: nextCardId,
+          selectedLinkId: nextLinkId,
+        });
+      }
+    },
+    [onUpdateSelection]
+  );
 
   const measureCards = useCallback(() => {
     const prev = cardRectsRef.current;
@@ -177,7 +337,7 @@ export const ResearchCanvasPanel: React.FC<ResearchCanvasPanelProps> = ({
   }, [cards, editingCardId, measureCards]);
 
   useEffect(() => {
-    if (!focusedCardId || !viewportRef.current) return;
+    if (!focusedCardId || !viewportRef.current || !activeDocId) return;
     const target = cardsRef.current.find((c) => c.id === focusedCardId);
     if (!target) return;
     const rect = viewportRef.current.getBoundingClientRect();
@@ -187,13 +347,17 @@ export const ResearchCanvasPanel: React.FC<ResearchCanvasPanelProps> = ({
     const cardH = cardRectsRef.current[target.id]?.height || 160;
     const desiredX = rect.width / 2 - (target.x + cardW / 2) * currentScale;
     const desiredY = rect.height / 2 - (target.y + cardH / 2) * currentScale;
-    setPan({ x: desiredX, y: desiredY });
-  }, [focusedCardId]);
+    commitViewport(desiredX, desiredY, Math.round(currentScale * 100));
+  }, [activeDocId, commitViewport, focusedCardId]);
 
   const handleFitToScreen = () => {
+    if (!hasActiveDocument) return;
     if (!viewportRef.current || cards.length === 0) {
-      setZoomPercent(85);
-      setPan({ x: 12, y: 12 });
+      commitViewport(
+        DEFAULT_CANVAS_VIEWPORT.x,
+        DEFAULT_CANVAS_VIEWPORT.y,
+        DEFAULT_CANVAS_VIEWPORT.zoomPercent
+      );
       return;
     }
     const rect = viewportRef.current.getBoundingClientRect();
@@ -219,15 +383,16 @@ export const ResearchCanvasPanel: React.FC<ResearchCanvasPanelProps> = ({
     const actualScale = nextZoom / 100;
     const offsetX = (rect.width - (maxX - minX) * actualScale) / 2 - minX * actualScale;
     const offsetY = (rect.height - (maxY - minY) * actualScale) / 2 - minY * actualScale;
-    setZoomPercent(nextZoom);
-    setPan({ x: Math.round(offsetX), y: Math.round(offsetY) });
+    commitViewport(offsetX, offsetY, nextZoom);
   };
 
   const handleViewportPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!hasActiveDocument) return;
     if (e.target !== e.currentTarget && canvasMode !== 'pan') return;
     if (e.button !== 0 && e.button !== 1) return;
 
     dragStateRef.current = {
+      docId: activeDocId,
       type: 'pan',
       startClientX: e.clientX,
       startClientY: e.clientY,
@@ -239,6 +404,7 @@ export const ResearchCanvasPanel: React.FC<ResearchCanvasPanelProps> = ({
   };
 
   const handleCardPointerDown = (e: React.PointerEvent<HTMLElement>, card: CanvasCard) => {
+    if (!hasActiveDocument) return;
     if (canvasMode === 'pan') return;
     if (editingCardId === card.id) return;
     const tag = (e.target as HTMLElement).tagName.toLowerCase();
@@ -253,17 +419,17 @@ export const ResearchCanvasPanel: React.FC<ResearchCanvasPanelProps> = ({
       } else if (connectSourceId === card.id) {
         setConnectSourceId(null);
       } else {
-        onAddLink(connectSourceId, card.id);
+        onAddLink(connectSourceId, card.id, activeDocId);
         setConnectSourceId(null);
         setCanvasMode('select');
       }
       return;
     }
 
-    setSelectedCardId(card.id);
-    setSelectedLinkId(null);
+    commitSelection(card.id, null);
 
     dragStateRef.current = {
+      docId: activeDocId,
       type: 'card',
       cardId: card.id,
       startClientX: e.clientX,
@@ -277,7 +443,7 @@ export const ResearchCanvasPanel: React.FC<ResearchCanvasPanelProps> = ({
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     const drag = dragStateRef.current;
-    if (!drag) return;
+    if (!drag || drag.docId !== activeDocIdRef.current) return;
 
     const dx = e.clientX - drag.startClientX;
     const dy = e.clientY - drag.startClientY;
@@ -286,16 +452,22 @@ export const ResearchCanvasPanel: React.FC<ResearchCanvasPanelProps> = ({
     }
 
     if (drag.type === 'pan') {
-      setPan({
-        x: drag.origX + dx,
-        y: drag.origY + dy,
-      });
+      const nextX = Math.round(drag.origX + dx);
+      const nextY = Math.round(drag.origY + dy);
+      setPan({ x: nextX, y: nextY });
+      liveViewportRef.current = {
+        docId: drag.docId,
+        x: nextX,
+        y: nextY,
+        zoomPercent: liveViewportRef.current.zoomPercent,
+      };
     } else if (drag.type === 'card' && drag.cardId) {
       const nextX = Math.round(drag.origX + dx / scale);
       const nextY = Math.round(drag.origY + dy / scale);
       onUpdateCards(
         cards.map((c) => (c.id === drag.cardId ? { ...c, x: nextX, y: nextY } : c)),
-        false
+        false,
+        drag.docId
       );
     }
   };
@@ -303,19 +475,31 @@ export const ResearchCanvasPanel: React.FC<ResearchCanvasPanelProps> = ({
   const handlePointerUp = () => {
     const drag = dragStateRef.current;
     if (!drag) return;
-    if (drag.type === 'card' && drag.moved) {
-      onUpdateCards(cards, true);
-    }
     dragStateRef.current = null;
+    if (drag.docId !== activeDocIdRef.current) return;
+
+    if (drag.type === 'pan' && drag.moved) {
+      onUpdateViewport(drag.docId, {
+        x: liveViewportRef.current.x,
+        y: liveViewportRef.current.y,
+        zoomPercent: liveViewportRef.current.zoomPercent,
+      });
+    } else if (drag.type === 'card' && drag.moved) {
+      onUpdateCards(cardsRef.current, true, drag.docId);
+    }
   };
 
   const handleAddCard = (type: 'sticky' | 'editable_note') => {
+    if (!hasActiveDocument) return;
     const rect = viewportRef.current?.getBoundingClientRect();
     const centerX = rect ? Math.round((rect.width / 2 - pan.x) / scale - 140) : 160;
     const centerY = rect ? Math.round((rect.height / 2 - pan.y) / scale - 70) : 160;
-    const newId = onAddNoteCard(type, Math.max(20, centerX), Math.max(20, centerY));
+    const newId = onAddNoteCard(type, Math.max(20, centerX), Math.max(20, centerY), activeDocId);
     setShowAddMenu(false);
-    setEditingCardId(newId);
+    if (newId) {
+      setEditingCardId(newId);
+      commitSelection(newId, null);
+    }
   };
 
   const cardMap = useMemo(() => {
@@ -325,15 +509,24 @@ export const ResearchCanvasPanel: React.FC<ResearchCanvasPanelProps> = ({
   }, [cards]);
 
   const updateCardField = (cardId: string, patch: Partial<CanvasCard>) => {
+    if (!hasActiveDocument) return;
     onUpdateCards(
       cards.map((c) => (c.id === cardId ? { ...c, ...patch } : c)),
-      true
+      true,
+      activeDocId
     );
   };
+
+  const canvasBackgroundClass = effectiveShowGridDots
+    ? 'canvas-dot-grid'
+    : backgroundTone === 'warm'
+    ? 'bg-surface-container-lowest'
+    : 'bg-surface-container-low';
 
   return (
     <section
       aria-label="Infinite Research Workspace"
+      data-canvas-doc-id={activeDocId || undefined}
       className={`relative flex flex-col bg-surface-container-low min-h-0 overflow-hidden ${className}`}
     >
       {/* Workspace Sub-Header Controls */}
@@ -342,6 +535,14 @@ export const ResearchCanvasPanel: React.FC<ResearchCanvasPanelProps> = ({
           <span className="font-title text-title-sm text-primary whitespace-nowrap">
             Research Canvas
           </span>
+          {activeDocFilename && (
+            <span
+              title={`Dedicated canvas for ${activeDocFilename}`}
+              className="hidden sm:inline-block font-mono text-mono-sm text-primary/80 bg-accent-blue-soft/60 px-gutter-sm py-0.5 rounded-sm truncate max-w-[180px]"
+            >
+              {activeDocFilename}
+            </span>
+          )}
           <span className="font-mono text-mono-sm text-on-surface-variant bg-surface-container-low px-gutter-sm py-0.5 rounded-sm tabular-nums whitespace-nowrap">
             {cards.length} {cards.length === 1 ? 'Card' : 'Cards'} • {links.length}{' '}
             {links.length === 1 ? 'Link' : 'Links'}
@@ -354,13 +555,14 @@ export const ResearchCanvasPanel: React.FC<ResearchCanvasPanelProps> = ({
               variant="primary"
               icon="note_add"
               compactOnMobile
+              disabled={!hasActiveDocument}
               onClick={() => setShowAddMenu((v) => !v)}
               aria-label="Add Note"
             >
               Add Note
             </Button>
 
-            {showAddMenu && (
+            {showAddMenu && hasActiveDocument && (
               <div className="absolute right-0 top-full mt-1 w-56 bg-surface-container-lowest border border-outline-variant rounded shadow-lg py-1 z-30">
                 <button
                   type="button"
@@ -404,6 +606,7 @@ export const ResearchCanvasPanel: React.FC<ResearchCanvasPanelProps> = ({
             icon="conversion_path"
             size="sm"
             bordered
+            disabled={!hasActiveDocument}
             active={canvasMode === 'connect'}
             aria-label="Connect cards"
             title="Draw connector between cards"
@@ -417,6 +620,7 @@ export const ResearchCanvasPanel: React.FC<ResearchCanvasPanelProps> = ({
             icon="pan_tool"
             size="sm"
             bordered
+            disabled={!hasActiveDocument}
             active={canvasMode === 'pan'}
             aria-label="Pan canvas"
             title="Pan tool (or drag empty canvas)"
@@ -425,11 +629,25 @@ export const ResearchCanvasPanel: React.FC<ResearchCanvasPanelProps> = ({
               setCanvasMode((m) => (m === 'pan' ? 'select' : 'pan'));
             }}
           />
+
+          <IconButton
+            icon="grid_4x4"
+            size="sm"
+            bordered
+            disabled={!hasActiveDocument}
+            active={effectiveShowGridDots}
+            aria-label="Toggle canvas dot grid for this PDF"
+            title="Toggle dot grid for this PDF's canvas"
+            onClick={() => {
+              if (!activeDocId) return;
+              onUpdatePreferences(activeDocId, { showGridDots: !effectiveShowGridDots });
+            }}
+          />
         </div>
       </div>
 
       {/* Mode Hint Banner when connecting */}
-      {canvasMode === 'connect' && (
+      {canvasMode === 'connect' && hasActiveDocument && (
         <div className="bg-accent-blue-soft border-b border-accent-blue/30 px-gutter-md py-1.5 flex items-center justify-between text-accent-blue z-10 shrink-0">
           <span className="font-label text-label-sm">
             {connectSourceId
@@ -459,19 +677,18 @@ export const ResearchCanvasPanel: React.FC<ResearchCanvasPanelProps> = ({
         onClick={(e) => {
           if (showAddMenu) setShowAddMenu(false);
           if (e.target === e.currentTarget) {
-            setSelectedCardId(null);
-            setSelectedLinkId(null);
+            commitSelection(null, null);
           }
         }}
         style={{
           backgroundPosition: `${pan.x}px ${pan.y}px`,
         }}
-        className={`flex-1 relative overflow-hidden select-none touch-none ${
-          showGridDots ? 'canvas-dot-grid' : 'bg-surface-container-low'
-        } ${canvasMode === 'pan' ? 'cursor-grab active:cursor-grabbing' : 'cursor-default'}`}
+        className={`flex-1 relative overflow-hidden select-none touch-none ${canvasBackgroundClass} ${
+          canvasMode === 'pan' ? 'cursor-grab active:cursor-grabbing' : 'cursor-default'
+        }`}
       >
-        {/* Clean Empty State for New Users */}
-        {cards.length === 0 && (
+        {/* Empty State: No PDF open vs Active PDF with Empty Canvas */}
+        {!hasActiveDocument ? (
           <div className="absolute inset-0 flex items-center justify-center p-6 pointer-events-none z-0">
             <div className="pointer-events-auto max-w-sm w-full bg-surface-container-lowest/95 border border-outline-variant rounded-lg p-6 text-center shadow-xs flex flex-col items-center gap-3">
               <div className="w-10 h-10 rounded bg-surface-container-low border border-outline-variant/60 text-primary flex items-center justify-center">
@@ -481,30 +698,54 @@ export const ResearchCanvasPanel: React.FC<ResearchCanvasPanelProps> = ({
               </div>
               <div className="flex flex-col gap-1">
                 <h3 className="font-headline text-headline-sm text-primary">
-                  Your research canvas is empty
+                  Select or upload a PDF document
                 </h3>
                 <p className="font-body text-body-sm text-on-surface-variant">
-                  Link highlighted paragraphs from your uploaded PDFs or add submission notes to map your legal arguments.
+                  Every PDF document maintains its own independent Research Canvas. Open or upload a PDF to view and edit its dedicated canvas.
                 </p>
-              </div>
-              <div className="flex items-center gap-2 pt-1">
-                <Button
-                  variant="secondary"
-                  icon="sticky_note_2"
-                  onClick={() => handleAddCard('sticky')}
-                >
-                  Sticky Note
-                </Button>
-                <Button
-                  variant="primary"
-                  icon="edit_note"
-                  onClick={() => handleAddCard('editable_note')}
-                >
-                  Submission Card
-                </Button>
               </div>
             </div>
           </div>
+        ) : (
+          cards.length === 0 && (
+            <div className="absolute inset-0 flex items-center justify-center p-6 pointer-events-none z-0">
+              <div className="pointer-events-auto max-w-sm w-full bg-surface-container-lowest/95 border border-outline-variant rounded-lg p-6 text-center shadow-xs flex flex-col items-center gap-3">
+                <div className="w-10 h-10 rounded bg-surface-container-low border border-outline-variant/60 text-primary flex items-center justify-center">
+                  <span className="material-symbols-outlined text-[20px]" aria-hidden="true">
+                    space_dashboard
+                  </span>
+                </div>
+                <div className="flex flex-col gap-1">
+                  <h3 className="font-headline text-headline-sm text-primary">
+                    This PDF&apos;s research canvas is empty
+                  </h3>
+                  <p className="font-body text-body-sm text-on-surface-variant">
+                    Link highlighted paragraphs from{' '}
+                    <span className="font-mono text-primary">
+                      {activeDocFilename || 'this PDF'}
+                    </span>{' '}
+                    or add submission notes to map arguments specifically for this document.
+                  </p>
+                </div>
+                <div className="flex items-center gap-2 pt-1">
+                  <Button
+                    variant="secondary"
+                    icon="sticky_note_2"
+                    onClick={() => handleAddCard('sticky')}
+                  >
+                    Sticky Note
+                  </Button>
+                  <Button
+                    variant="primary"
+                    icon="edit_note"
+                    onClick={() => handleAddCard('editable_note')}
+                  >
+                    Submission Card
+                  </Button>
+                </div>
+              </div>
+            </div>
+          )
         )}
 
         {/* Transformed World Layer */}
@@ -547,11 +788,10 @@ export const ResearchCanvasPanel: React.FC<ResearchCanvasPanelProps> = ({
                     strokeWidth={18}
                     onClick={(e) => {
                       e.stopPropagation();
-                      setSelectedCardId(null);
                       if (selectedLinkId === link.id) {
-                        onToggleLinkStyle(link.id);
+                        onToggleLinkStyle(link.id, activeDocId);
                       } else {
-                        setSelectedLinkId(link.id);
+                        commitSelection(null, link.id);
                       }
                     }}
                   />
@@ -578,8 +818,8 @@ export const ResearchCanvasPanel: React.FC<ResearchCanvasPanelProps> = ({
                       transform={`translate(${geom.midX}, ${geom.midY})`}
                       onClick={(e) => {
                         e.stopPropagation();
-                        setSelectedLinkId(null);
-                        onRemoveLink(link.id);
+                        commitSelection(null, null);
+                        onRemoveLink(link.id, activeDocId);
                       }}
                     >
                       <circle r={11} fill="#FFFFFF" stroke="#BA1A1A" strokeWidth={1.5} />
@@ -668,7 +908,7 @@ export const ResearchCanvasPanel: React.FC<ResearchCanvasPanelProps> = ({
                       type="button"
                       onClick={(e) => {
                         e.stopPropagation();
-                        onDeleteCard(card.id);
+                        onDeleteCard(card.id, activeDocId);
                       }}
                       title="Delete card"
                       aria-label="Delete card"
@@ -941,9 +1181,10 @@ export const ResearchCanvasPanel: React.FC<ResearchCanvasPanelProps> = ({
         <div className="absolute bottom-4 right-4 sm:right-6 flex items-center gap-gutter-xs bg-surface-container-lowest border border-outline-variant rounded px-gutter-sm py-gutter-xs shadow-[0_4px_16px_rgba(0,32,70,0.08)] z-10">
           <button
             type="button"
-            onClick={() => setZoomPercent((z) => Math.max(40, z - 10))}
+            disabled={!hasActiveDocument}
+            onClick={() => commitViewport(pan.x, pan.y, Math.max(40, zoomPercent - 10))}
             aria-label="Zoom out canvas"
-            className="text-on-surface-variant hover:text-primary cursor-pointer inline-flex items-center p-1 sm:p-0"
+            className="text-on-surface-variant hover:text-primary cursor-pointer inline-flex items-center p-1 sm:p-0 disabled:opacity-40"
           >
             <span className="material-symbols-outlined text-[16px]">remove</span>
           </button>
@@ -952,18 +1193,20 @@ export const ResearchCanvasPanel: React.FC<ResearchCanvasPanelProps> = ({
           </span>
           <button
             type="button"
-            onClick={() => setZoomPercent((z) => Math.min(150, z + 10))}
+            disabled={!hasActiveDocument}
+            onClick={() => commitViewport(pan.x, pan.y, Math.min(150, zoomPercent + 10))}
             aria-label="Zoom in canvas"
-            className="text-on-surface-variant hover:text-primary cursor-pointer inline-flex items-center p-1 sm:p-0"
+            className="text-on-surface-variant hover:text-primary cursor-pointer inline-flex items-center p-1 sm:p-0 disabled:opacity-40"
           >
             <span className="material-symbols-outlined text-[16px]">add</span>
           </button>
           <div className="h-4 w-px bg-outline-variant mx-gutter-xs" />
           <button
             type="button"
+            disabled={!hasActiveDocument}
             onClick={handleFitToScreen}
             aria-label="Fit workspace to screen"
-            className="font-label text-label-sm text-primary hover:underline cursor-pointer px-1"
+            className="font-label text-label-sm text-primary hover:underline cursor-pointer px-1 disabled:opacity-40"
           >
             Fit
           </button>

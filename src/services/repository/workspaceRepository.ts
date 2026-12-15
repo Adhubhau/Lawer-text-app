@@ -5,6 +5,11 @@ export interface WorkspaceSnapshot {
   settings: WorkspaceSettings;
 }
 
+export interface DeleteDocumentOptions {
+  /** Only delete the PDF's Research Canvas cards, links, and viewport when explicitly requested by the user */
+  deleteCanvas?: boolean;
+}
+
 /**
  * User-scoped persistence contract for LAWYER TEXT.
  * Every operation is strictly isolated by authenticated userId.
@@ -16,7 +21,8 @@ export interface WorkspaceRepository {
   deleteDocumentPermanently(
     userId: string,
     projectId: string,
-    documentItem: LegalDocument
+    documentItem: LegalDocument,
+    options?: DeleteDocumentOptions
   ): Promise<void>;
   resetWorkspace(userId: string): Promise<WorkspaceSnapshot>;
 }

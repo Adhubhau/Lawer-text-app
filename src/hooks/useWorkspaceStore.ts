@@ -1,10 +1,22 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createEmptyMatter, DEFAULT_SETTINGS } from '../data/initialWorkspace';
 import { createWorkspaceRepository } from '../services/repository/firebaseWorkspaceRepository';
+import { DeleteDocumentOptions } from '../services/repository/workspaceRepository';
 import { pdfStorageProvider } from '../services/storage';
+import {
+  createEmptyDocumentCanvas,
+  findExistingDocumentByDriveId,
+  getActiveDocumentCanvas,
+  migrateLegacySharedCanvas,
+  normalizeCanvasViewport,
+  updateDocumentCanvas,
+  withActiveCanvasMirrored,
+} from '../services/workspace/documentCanvasUtils';
 import {
   AnnotationColor,
   CanvasCard,
+  DocumentCanvasPreferences,
+  DocumentCanvasViewport,
   DocumentPage,
   LegalDocument,
   MatterWorkspace,
@@ -47,6 +59,22 @@ interface WorkspaceHistoryState {
   future: MatterWorkspace[];
 }
 
+function stripTransientDocFields(docs: LegalDocument[]): Array<Omit<LegalDocument, 'cloudSyncStatus'>> {
+  return docs.map(({ cloudSyncStatus: _transient, ...persisted }) => persisted);
+}
+
+function stripTransientCanvasFields(
+  canvasesByDocId: MatterWorkspace['canvasesByDocId']
+): Record<string, unknown> {
+  const result: Record<string, unknown> = {};
+  for (const [docId, canvas] of Object.entries(canvasesByDocId ?? {})) {
+    if (!canvas) continue;
+    const { updatedAt: _ts, ...stableCanvas } = canvas;
+    result[docId] = stableCanvas;
+  }
+  return result;
+}
+
 function buildPersistSignature(
   matter: MatterWorkspace,
   settings: WorkspaceSettings
@@ -56,10 +84,10 @@ function buildPersistSignature(
     title: matter.title,
     court: matter.court,
     activeDocId: matter.activeDocId,
-    documents: matter.documents,
-    closedDocuments: matter.closedDocuments ?? [],
-    cards: matter.cards,
-    links: matter.links,
+    documents: stripTransientDocFields(matter.documents),
+    closedDocuments: stripTransientDocFields(matter.closedDocuments ?? []),
+    canvasesByDocId: stripTransientCanvasFields(matter.canvasesByDocId),
+    legacySharedCanvas: matter.legacySharedCanvas ?? null,
     settings,
   });
 }
@@ -107,6 +135,11 @@ export function useWorkspaceStore(userId: string | null) {
 
   const { matter, past, future } = history;
 
+  const activeCanvas = useMemo(
+    () => getActiveDocumentCanvas(matter, settings.showGridDots),
+    [matter, settings.showGridDots]
+  );
+
   // Hydrate strictly isolated workspace whenever authenticated userId changes
   useEffect(() => {
     let active = true;
@@ -131,11 +164,12 @@ export function useWorkspaceStore(userId: string | null) {
       .loadWorkspace(userId)
       .then((snapshot) => {
         if (!active) return;
-        lastSavedSignatureRef.current = buildPersistSignature(
+        const migratedMatter = migrateLegacySharedCanvas(
           snapshot.matter,
-          snapshot.settings
+          snapshot.settings.showGridDots
         );
-        setHistory({ matter: snapshot.matter, past: [], future: [] });
+        lastSavedSignatureRef.current = buildPersistSignature(migratedMatter, snapshot.settings);
+        setHistory({ matter: migratedMatter, past: [], future: [] });
         setSettings(snapshot.settings);
         setActiveColor(snapshot.settings.defaultHighlightColor);
         setHydratedForUserId(userId);
@@ -197,10 +231,14 @@ export function useWorkspaceStore(userId: string | null) {
   const commitChange = useCallback(
     (updater: (prev: MatterWorkspace) => MatterWorkspace, recordHistory = true) => {
       setHistory((prevState) => {
-        const nextMatter = {
-          ...updater(prevState.matter),
+        const nextRaw = updater(prevState.matter);
+        if (nextRaw === prevState.matter) {
+          return prevState;
+        }
+        const nextMatter = withActiveCanvasMirrored({
+          ...nextRaw,
           updatedAt: new Date().toISOString(),
-        };
+        });
         if (recordHistory) {
           return {
             matter: nextMatter,
@@ -222,7 +260,7 @@ export function useWorkspaceStore(userId: string | null) {
       if (prevState.past.length === 0) return prevState;
       const previous = prevState.past[prevState.past.length - 1];
       return {
-        matter: previous,
+        matter: withActiveCanvasMirrored(previous),
         past: prevState.past.slice(0, -1),
         future: [prevState.matter, ...prevState.future.slice(0, 29)],
       };
@@ -234,7 +272,7 @@ export function useWorkspaceStore(userId: string | null) {
       if (prevState.future.length === 0) return prevState;
       const next = prevState.future[0];
       return {
-        matter: next,
+        matter: withActiveCanvasMirrored(next),
         past: [...prevState.past.slice(-29), prevState.matter],
         future: prevState.future.slice(1),
       };
@@ -247,7 +285,30 @@ export function useWorkspaceStore(userId: string | null) {
   );
 
   const selectDocument = useCallback(
-    (docId: string) => commitChange((m) => ({ ...m, activeDocId: docId }), false),
+    (docId: string) =>
+      commitChange((m) => {
+        if (!docId) {
+          return { ...m, activeDocId: '' };
+        }
+        const matchedDoc =
+          m.documents.find((d) => d.id === docId) ??
+          (m.closedDocuments ?? []).find((d) => d.id === docId);
+        const existingCanvas = m.canvasesByDocId?.[docId];
+        const nextCanvases = existingCanvas
+          ? m.canvasesByDocId
+          : {
+              ...(m.canvasesByDocId ?? {}),
+              [docId]: createEmptyDocumentCanvas(docId, {
+                driveFileId: matchedDoc?.driveFileId,
+                showGridDots: settingsRef.current.showGridDots,
+              }),
+            };
+        return {
+          ...m,
+          activeDocId: docId,
+          canvasesByDocId: nextCanvases,
+        };
+      }, false),
     [commitChange]
   );
 
@@ -271,15 +332,93 @@ export function useWorkspaceStore(userId: string | null) {
         ...doc,
         ownerId: doc.ownerId ?? userId ?? undefined,
       };
-      commitChange(
-        (m) => ({
+      commitChange((m) => {
+        // Deduplicate by Google Drive file ID so reopening the same Drive PDF restores its existing canvas
+        const existingByDrive = ownedDoc.driveFileId
+          ? findExistingDocumentByDriveId(m, ownedDoc.driveFileId)
+          : null;
+
+        if (existingByDrive) {
+          const existingDoc = existingByDrive.doc;
+          const mergedDoc: LegalDocument = {
+            ...existingDoc,
+            storagePath: ownedDoc.storagePath || existingDoc.storagePath,
+            driveFileId: existingDoc.driveFileId || ownedDoc.driveFileId,
+            driveFolderId: ownedDoc.driveFolderId || existingDoc.driveFolderId,
+            fileSize: ownedDoc.fileSize || existingDoc.fileSize,
+            uploadStatus:
+              existingDoc.driveFileId || ownedDoc.driveFileId
+                ? 'cloud_saved'
+                : existingDoc.uploadStatus,
+            cloudSyncStatus:
+              existingDoc.driveFileId || ownedDoc.driveFileId
+                ? 'cloud_saved'
+                : existingDoc.cloudSyncStatus,
+            totalPages:
+              ownedDoc.totalPages > 1 ? ownedDoc.totalPages : existingDoc.totalPages,
+            pages:
+              ownedDoc.pages.length > existingDoc.pages.length
+                ? ownedDoc.pages
+                : existingDoc.pages,
+            lastModifiedAt: new Date().toISOString(),
+          };
+          const existingCanvas =
+            m.canvasesByDocId?.[existingDoc.id] ??
+            createEmptyDocumentCanvas(existingDoc.id, {
+              driveFileId: mergedDoc.driveFileId,
+              showGridDots: settingsRef.current.showGridDots,
+            });
+          const nextCanvases = {
+            ...(m.canvasesByDocId ?? {}),
+            [existingDoc.id]: {
+              ...existingCanvas,
+              driveFileId: mergedDoc.driveFileId || existingCanvas.driveFileId,
+            },
+          };
+
+          if (existingByDrive.isClosed) {
+            return {
+              ...m,
+              activeDocId: existingDoc.id,
+              documents: [...m.documents, mergedDoc],
+              closedDocuments: (m.closedDocuments ?? []).filter((d) => d.id !== existingDoc.id),
+              canvasesByDocId: nextCanvases,
+            };
+          }
+
+          return {
+            ...m,
+            activeDocId: existingDoc.id,
+            documents: m.documents.map((d) => (d.id === existingDoc.id ? mergedDoc : d)),
+            canvasesByDocId: nextCanvases,
+          };
+        }
+
+        // Also avoid duplicating by exact document ID
+        const alreadyOpen = m.documents.some((d) => d.id === ownedDoc.id);
+        const existingCanvas =
+          m.canvasesByDocId?.[ownedDoc.id] ??
+          createEmptyDocumentCanvas(ownedDoc.id, {
+            driveFileId: ownedDoc.driveFileId,
+            showGridDots: settingsRef.current.showGridDots,
+          });
+
+        return {
           ...m,
           activeDocId: ownedDoc.id,
-          documents: [...m.documents, ownedDoc],
+          documents: alreadyOpen
+            ? m.documents.map((d) => (d.id === ownedDoc.id ? ownedDoc : d))
+            : [...m.documents, ownedDoc],
           closedDocuments: (m.closedDocuments ?? []).filter((d) => d.id !== ownedDoc.id),
-        }),
-        true
-      );
+          canvasesByDocId: {
+            ...(m.canvasesByDocId ?? {}),
+            [ownedDoc.id]: {
+              ...existingCanvas,
+              driveFileId: ownedDoc.driveFileId || existingCanvas.driveFileId,
+            },
+          },
+        };
+      }, true);
     },
     [commitChange, userId]
   );
@@ -371,10 +510,12 @@ export function useWorkspaceStore(userId: string | null) {
     ) => {
       commitChange(
         (m) => {
+          let resolvedDriveIdForCanvas: string | undefined;
           const patchDoc = (d: LegalDocument): LegalDocument => {
             if (d.id !== docId) return d;
             // Never overwrite an already-stored original driveFileId
             const preservedDriveFileId = d.driveFileId || patch.driveFileId;
+            resolvedDriveIdForCanvas = preservedDriveFileId;
             const nextTotal = patch.totalPages ? Math.max(1, patch.totalPages) : d.totalPages;
             const existingEditedIds = d.editedDriveFileIds ?? [];
             let nextEditedIds = existingEditedIds;
@@ -400,10 +541,24 @@ export function useWorkspaceStore(userId: string | null) {
               lastModifiedAt: patch.lastModifiedAt ?? new Date().toISOString(),
             };
           };
+
+          const existingCanvas = m.canvasesByDocId?.[docId];
+          const nextCanvases =
+            resolvedDriveIdForCanvas && existingCanvas && !existingCanvas.driveFileId
+              ? {
+                  ...m.canvasesByDocId,
+                  [docId]: {
+                    ...existingCanvas,
+                    driveFileId: resolvedDriveIdForCanvas,
+                  },
+                }
+              : m.canvasesByDocId;
+
           return {
             ...m,
             documents: m.documents.map(patchDoc),
             closedDocuments: (m.closedDocuments ?? []).map(patchDoc),
+            canvasesByDocId: nextCanvases,
           };
         },
         false
@@ -437,8 +592,8 @@ export function useWorkspaceStore(userId: string | null) {
   );
 
   /**
-   * Closes a PDF tab from the active reader without deleting its cloud file
-   * or Firestore metadata. Updates activeDocId immediately.
+   * Closes a PDF tab from the active reader without deleting its cloud file,
+   * Firestore metadata, or its independent Research Canvas.
    */
   const closeDocumentTab = useCallback(
     (docId: string) => {
@@ -476,11 +631,21 @@ export function useWorkspaceStore(userId: string | null) {
       commitChange((m) => {
         const target = (m.closedDocuments ?? []).find((d) => d.id === docId);
         if (!target) return m;
+        const existingCanvas =
+          m.canvasesByDocId?.[docId] ??
+          createEmptyDocumentCanvas(docId, {
+            driveFileId: target.driveFileId,
+            showGridDots: settingsRef.current.showGridDots,
+          });
         return {
           ...m,
           activeDocId: target.id,
           documents: [...m.documents, target],
           closedDocuments: (m.closedDocuments ?? []).filter((d) => d.id !== docId),
+          canvasesByDocId: {
+            ...(m.canvasesByDocId ?? {}),
+            [docId]: existingCanvas,
+          },
         };
       }, true);
     },
@@ -489,10 +654,11 @@ export function useWorkspaceStore(userId: string | null) {
 
   /**
    * Permanently deletes a user's own PDF document from local IndexedDB storage
-   * and its Firestore metadata, then updates the workspace immediately.
+   * and its Firestore metadata. Only deletes the PDF's Research Canvas when
+   * `options?.deleteCanvas === true` — never silently deletes canvas data.
    */
   const deleteDocumentPermanently = useCallback(
-    async (docId: string): Promise<void> => {
+    async (docId: string, options?: DeleteDocumentOptions): Promise<void> => {
       if (!userId) {
         throw new Error('Authentication required to permanently delete documents.');
       }
@@ -504,12 +670,14 @@ export function useWorkspaceStore(userId: string | null) {
 
       if (!targetDoc) return;
 
-      await repository.deleteDocumentPermanently(userId, currentMatter.id, targetDoc);
+      await repository.deleteDocumentPermanently(userId, currentMatter.id, targetDoc, options);
 
-      const closingIndex = currentMatter.documents.findIndex((d) => d.id === docId);
-      const remainingDocs = currentMatter.documents.filter((d) => d.id !== docId);
-      let nextActiveDocId = currentMatter.activeDocId;
-      if (currentMatter.activeDocId === docId) {
+      if (activeUserIdRef.current !== userId) return;
+      const latestMatter = matterRef.current;
+      const closingIndex = latestMatter.documents.findIndex((d) => d.id === docId);
+      const remainingDocs = latestMatter.documents.filter((d) => d.id !== docId);
+      let nextActiveDocId = latestMatter.activeDocId;
+      if (latestMatter.activeDocId === docId) {
         const fallbackDoc =
           remainingDocs[closingIndex] ??
           remainingDocs[closingIndex - 1] ??
@@ -517,16 +685,27 @@ export function useWorkspaceStore(userId: string | null) {
         nextActiveDocId = fallbackDoc?.id ?? '';
       }
 
-      const nextMatter: MatterWorkspace = {
-        ...currentMatter,
+      const nextCanvasesByDocId = { ...(latestMatter.canvasesByDocId ?? {}) };
+      if (options?.deleteCanvas) {
+        delete nextCanvasesByDocId[docId];
+      } else if (nextCanvasesByDocId[docId]) {
+        // Preserve the user's canvas cards & links safely, clearing only broken jump targets to the deleted PDF
+        nextCanvasesByDocId[docId] = {
+          ...nextCanvasesByDocId[docId],
+          cards: nextCanvasesByDocId[docId].cards.map((card) =>
+            card.jumpTarget?.docId === docId ? { ...card, jumpTarget: undefined } : card
+          ),
+        };
+      }
+
+      const nextMatter = withActiveCanvasMirrored({
+        ...latestMatter,
         activeDocId: nextActiveDocId,
         documents: remainingDocs,
-        closedDocuments: (currentMatter.closedDocuments ?? []).filter((d) => d.id !== docId),
-        cards: currentMatter.cards.map((card) =>
-          card.jumpTarget?.docId === docId ? { ...card, jumpTarget: undefined } : card
-        ),
+        closedDocuments: (latestMatter.closedDocuments ?? []).filter((d) => d.id !== docId),
+        canvasesByDocId: nextCanvasesByDocId,
         updatedAt: new Date().toISOString(),
-      };
+      });
 
       const nextSig = buildPersistSignature(nextMatter, settingsRef.current);
       setHistory({ matter: nextMatter, past: [], future: [] });
@@ -534,7 +713,9 @@ export function useWorkspaceStore(userId: string | null) {
       await repository
         .saveWorkspace(userId, { matter: nextMatter, settings: settingsRef.current })
         .then(() => {
-          lastSavedSignatureRef.current = nextSig;
+          if (activeUserIdRef.current === userId) {
+            lastSavedSignatureRef.current = nextSig;
+          }
         })
         .catch(() => {});
     },
@@ -709,10 +890,12 @@ export function useWorkspaceStore(userId: string | null) {
       const truncated = quote.length > 165 ? `${quote.slice(0, 162).trim()}...` : quote;
 
       commitChange((m) => {
-        const excerptCount = m.cards.filter((c) => c.type === 'excerpt').length + 1;
-        const offset = (m.cards.length % 4) * 28;
+        const existingDocCards = m.canvasesByDocId?.[docId]?.cards ?? [];
+        const excerptCount = existingDocCards.filter((c) => c.type === 'excerpt').length + 1;
+        const offset = (existingDocCards.length % 4) * 28;
         const newCard: CanvasCard = {
           id: cardId,
+          documentId: docId,
           type: 'excerpt',
           x: 60 + offset,
           y: 48 + offset,
@@ -731,10 +914,19 @@ export function useWorkspaceStore(userId: string | null) {
           },
         };
 
+        const withCard = updateDocumentCanvas(
+          m,
+          docId,
+          (canvas) => ({
+            ...canvas,
+            cards: [...canvas.cards, newCard],
+          }),
+          settingsRef.current.showGridDots
+        );
+
         return {
-          ...m,
-          cards: [...m.cards, newCard],
-          documents: m.documents.map((rawDoc) => {
+          ...withCard,
+          documents: withCard.documents.map((rawDoc) => {
             if (rawDoc.id !== docId) return rawDoc;
             const d = ensurePageInDocument(rawDoc, pageNumber);
             return {
@@ -778,18 +970,34 @@ export function useWorkspaceStore(userId: string | null) {
   );
 
   const updateCards = useCallback(
-    (cards: CanvasCard[], recordHistory = true) =>
-      commitChange((m) => ({ ...m, cards }), recordHistory),
+    (cards: CanvasCard[], recordHistory = true, targetDocId?: string) => {
+      const resolvedDocId = targetDocId ?? matterRef.current.activeDocId;
+      if (!resolvedDocId) return;
+      commitChange(
+        (m) =>
+          updateDocumentCanvas(
+            m,
+            resolvedDocId,
+            (canvas) => ({ ...canvas, cards }),
+            settingsRef.current.showGridDots
+          ),
+        recordHistory
+      );
+    },
     [commitChange]
   );
 
   const addNoteCard = useCallback(
-    (type: 'sticky' | 'editable_note', x: number, y: number): string => {
-      const id = `card-${Date.now()}`;
+    (type: 'sticky' | 'editable_note', x: number, y: number, targetDocId?: string): string => {
+      const resolvedDocId = targetDocId ?? matterRef.current.activeDocId;
+      if (!resolvedDocId) return '';
+
+      const id = `card-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
       const newCard: CanvasCard =
         type === 'sticky'
           ? {
               id,
+              documentId: resolvedDocId,
               type: 'sticky',
               x,
               y,
@@ -800,6 +1008,7 @@ export function useWorkspaceStore(userId: string | null) {
             }
           : {
               id,
+              documentId: resolvedDocId,
               type: 'editable_note',
               x,
               y,
@@ -809,83 +1018,241 @@ export function useWorkspaceStore(userId: string | null) {
               bullets: ['Cite authority and statutory standard.'],
             };
 
-      commitChange((m) => ({ ...m, cards: [...m.cards, newCard] }), true);
+      commitChange(
+        (m) =>
+          updateDocumentCanvas(
+            m,
+            resolvedDocId,
+            (canvas) => ({
+              ...canvas,
+              cards: [...canvas.cards, newCard],
+            }),
+            settingsRef.current.showGridDots
+          ),
+        true
+      );
       return id;
     },
     [commitChange]
   );
 
   const deleteCard = useCallback(
-    (cardId: string) => {
-      commitChange(
-        (m) => ({
-          ...m,
-          cards: m.cards.filter((c) => c.id !== cardId),
-          links: m.links.filter((l) => l.fromCardId !== cardId && l.toCardId !== cardId),
-          documents: m.documents.map((d) => ({
-            ...d,
-            pages: d.pages.map((p) => ({
-              ...p,
-              paragraphs: p.paragraphs.map((para) =>
-                para.linkedCardId === cardId
-                  ? { ...para, linkedCardId: undefined, linkedLabel: undefined }
-                  : para
-              ),
-            })),
-          })),
-        }),
-        true
-      );
-    },
-    [commitChange]
-  );
-
-  const addLink = useCallback(
-    (fromCardId: string, toCardId: string) => {
+    (cardId: string, targetDocId?: string) => {
+      const resolvedDocId = targetDocId ?? matterRef.current.activeDocId;
+      if (!resolvedDocId) return;
       commitChange((m) => {
-        const exists = m.links.some(
-          (l) =>
-            (l.fromCardId === fromCardId && l.toCardId === toCardId) ||
-            (l.fromCardId === toCardId && l.toCardId === fromCardId)
+        const updated = updateDocumentCanvas(
+          m,
+          resolvedDocId,
+          (canvas) => ({
+            ...canvas,
+            cards: canvas.cards.filter((c) => c.id !== cardId),
+            links: canvas.links.filter((l) => l.fromCardId !== cardId && l.toCardId !== cardId),
+            selectedCardId: canvas.selectedCardId === cardId ? null : canvas.selectedCardId,
+          }),
+          settingsRef.current.showGridDots
         );
-        if (exists) return m;
         return {
-          ...m,
-          links: [
-            ...m.links,
-            {
-              id: `link-${Date.now()}`,
-              fromCardId,
-              toCardId,
-              color: 'blue',
-              dashed: false,
-            },
-          ],
+          ...updated,
+          documents: updated.documents.map((d) =>
+            d.id !== resolvedDocId
+              ? d
+              : {
+                  ...d,
+                  pages: d.pages.map((p) => ({
+                    ...p,
+                    paragraphs: p.paragraphs.map((para) =>
+                      para.linkedCardId === cardId
+                        ? { ...para, linkedCardId: undefined, linkedLabel: undefined }
+                        : para
+                    ),
+                  })),
+                }
+          ),
         };
       }, true);
     },
     [commitChange]
   );
 
+  const addLink = useCallback(
+    (fromCardId: string, toCardId: string, targetDocId?: string) => {
+      const resolvedDocId = targetDocId ?? matterRef.current.activeDocId;
+      if (!resolvedDocId || fromCardId === toCardId) return;
+      commitChange(
+        (m) =>
+          updateDocumentCanvas(
+            m,
+            resolvedDocId,
+            (canvas) => {
+              const hasFrom = canvas.cards.some((c) => c.id === fromCardId);
+              const hasTo = canvas.cards.some((c) => c.id === toCardId);
+              if (!hasFrom || !hasTo) return canvas;
+              const exists = canvas.links.some(
+                (l) =>
+                  (l.fromCardId === fromCardId && l.toCardId === toCardId) ||
+                  (l.fromCardId === toCardId && l.toCardId === fromCardId)
+              );
+              if (exists) return canvas;
+              return {
+                ...canvas,
+                links: [
+                  ...canvas.links,
+                  {
+                    id: `link-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+                    documentId: resolvedDocId,
+                    fromCardId,
+                    toCardId,
+                    color: 'blue',
+                    dashed: false,
+                  },
+                ],
+              };
+            },
+            settingsRef.current.showGridDots
+          ),
+        true
+      );
+    },
+    [commitChange]
+  );
+
   const removeLink = useCallback(
-    (linkId: string) =>
-      commitChange((m) => ({ ...m, links: m.links.filter((l) => l.id !== linkId) }), true),
+    (linkId: string, targetDocId?: string) => {
+      const resolvedDocId = targetDocId ?? matterRef.current.activeDocId;
+      if (!resolvedDocId) return;
+      commitChange(
+        (m) =>
+          updateDocumentCanvas(
+            m,
+            resolvedDocId,
+            (canvas) => ({
+              ...canvas,
+              links: canvas.links.filter((l) => l.id !== linkId),
+              selectedLinkId: canvas.selectedLinkId === linkId ? null : canvas.selectedLinkId,
+            }),
+            settingsRef.current.showGridDots
+          ),
+        true
+      );
+    },
     [commitChange]
   );
 
   const toggleLinkStyle = useCallback(
-    (linkId: string) =>
+    (linkId: string, targetDocId?: string) => {
+      const resolvedDocId = targetDocId ?? matterRef.current.activeDocId;
+      if (!resolvedDocId) return;
       commitChange(
-        (m) => ({
-          ...m,
-          links: m.links.map((l) =>
-            l.id === linkId
-              ? { ...l, dashed: !l.dashed, color: l.color === 'blue' ? 'neutral' : 'blue' }
-              : l
+        (m) =>
+          updateDocumentCanvas(
+            m,
+            resolvedDocId,
+            (canvas) => ({
+              ...canvas,
+              links: canvas.links.map((l) =>
+                l.id === linkId
+                  ? { ...l, dashed: !l.dashed, color: l.color === 'blue' ? 'neutral' : 'blue' }
+                  : l
+              ),
+            }),
+            settingsRef.current.showGridDots
           ),
-        }),
         true
-      ),
+      );
+    },
+    [commitChange]
+  );
+
+  const updateCanvasViewport = useCallback(
+    (docId: string, viewport: Partial<DocumentCanvasViewport>) => {
+      if (!docId) return;
+      commitChange((m) => {
+        const current = m.canvasesByDocId?.[docId];
+        const nextViewport = normalizeCanvasViewport({
+          ...(current?.viewport ?? {}),
+          ...viewport,
+        });
+        if (
+          current &&
+          current.viewport.x === nextViewport.x &&
+          current.viewport.y === nextViewport.y &&
+          current.viewport.zoomPercent === nextViewport.zoomPercent
+        ) {
+          return m;
+        }
+        return updateDocumentCanvas(
+          m,
+          docId,
+          (canvas) => ({
+            ...canvas,
+            viewport: nextViewport,
+          }),
+          settingsRef.current.showGridDots
+        );
+      }, false);
+    },
+    [commitChange]
+  );
+
+  const updateCanvasSelection = useCallback(
+    (
+      docId: string,
+      selection: { selectedCardId?: string | null; selectedLinkId?: string | null }
+    ) => {
+      if (!docId) return;
+      commitChange((m) => {
+        const current = m.canvasesByDocId?.[docId];
+        const nextCardId =
+          selection.selectedCardId !== undefined
+            ? selection.selectedCardId
+            : current?.selectedCardId ?? null;
+        const nextLinkId =
+          selection.selectedLinkId !== undefined
+            ? selection.selectedLinkId
+            : current?.selectedLinkId ?? null;
+        if (
+          current &&
+          (current.selectedCardId ?? null) === nextCardId &&
+          (current.selectedLinkId ?? null) === nextLinkId
+        ) {
+          return m;
+        }
+        return updateDocumentCanvas(
+          m,
+          docId,
+          (canvas) => ({
+            ...canvas,
+            selectedCardId: nextCardId,
+            selectedLinkId: nextLinkId,
+          }),
+          settingsRef.current.showGridDots
+        );
+      }, false);
+    },
+    [commitChange]
+  );
+
+  const updateCanvasPreferences = useCallback(
+    (docId: string, prefs: Partial<DocumentCanvasPreferences>) => {
+      if (!docId) return;
+      commitChange(
+        (m) =>
+          updateDocumentCanvas(
+            m,
+            docId,
+            (canvas) => ({
+              ...canvas,
+              preferences: {
+                ...(canvas.preferences ?? {}),
+                ...prefs,
+              },
+            }),
+            settingsRef.current.showGridDots
+          ),
+        false
+      );
+    },
     [commitChange]
   );
 
@@ -944,14 +1311,16 @@ export function useWorkspaceStore(userId: string | null) {
   const resetWorkspace = useCallback(async () => {
     if (!userId) return;
     const fresh = await repository.resetWorkspace(userId);
-    lastSavedSignatureRef.current = buildPersistSignature(fresh.matter, fresh.settings);
-    setHistory({ matter: fresh.matter, past: [], future: [] });
+    const migrated = migrateLegacySharedCanvas(fresh.matter, fresh.settings.showGridDots);
+    lastSavedSignatureRef.current = buildPersistSignature(migrated, fresh.settings);
+    setHistory({ matter: migrated, past: [], future: [] });
     setSettings(fresh.settings);
     setActiveColor(fresh.settings.defaultHighlightColor);
   }, [repository, userId]);
 
   return {
     matter,
+    activeCanvas,
     settings,
     isHydrating: Boolean(userId) && hydratedForUserId !== userId,
     saveStatus,
@@ -988,6 +1357,9 @@ export function useWorkspaceStore(userId: string | null) {
     addLink,
     removeLink,
     toggleLinkStyle,
+    updateCanvasViewport,
+    updateCanvasSelection,
+    updateCanvasPreferences,
     jumpToPdf,
     focusCard,
     updateSettings,

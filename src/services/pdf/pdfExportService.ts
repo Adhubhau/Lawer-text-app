@@ -126,6 +126,19 @@ function measureTextWidthSafe(font: PDFFont, text: string, fontSize: number): nu
   }
 }
 
+function splitGraphemes(text: string): string[] {
+  if (!text) return [];
+  if (typeof Intl !== 'undefined' && 'Segmenter' in Intl) {
+    try {
+      const segmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+      return Array.from(segmenter.segment(text), (entry) => entry.segment);
+    } catch {
+      // Fallback below
+    }
+  }
+  return Array.from(text);
+}
+
 function wrapTextToWidth(
   text: string,
   font: PDFFont,
@@ -157,9 +170,9 @@ function wrapTextToWidth(
         if (measureTextWidthSafe(font, nextWord, fontSize) <= safeMaxWidth) {
           currentLine = nextWord;
         } else {
-          // Hard-wrap single ultra-long token
+          // Hard-wrap single ultra-long token without splitting Devanagari grapheme clusters
           let chunk = '';
-          for (const ch of Array.from(nextWord)) {
+          for (const ch of splitGraphemes(nextWord)) {
             if (chunk && measureTextWidthSafe(font, chunk + ch, fontSize) > safeMaxWidth) {
               lines.push(chunk);
               chunk = ch;
@@ -172,7 +185,7 @@ function wrapTextToWidth(
       } else {
         // Hard-wrap when first word itself exceeds width
         let chunk = '';
-        for (const ch of Array.from(candidate)) {
+        for (const ch of splitGraphemes(candidate)) {
           if (chunk && measureTextWidthSafe(font, chunk + ch, fontSize) > safeMaxWidth) {
             lines.push(chunk);
             chunk = ch;
@@ -197,7 +210,14 @@ function drawEditOnPdfPage(
   edit: PdfTextEditOperation,
   font: PDFFont
 ): void {
-  const { width: pageWidth, height: pageHeight } = page.getSize();
+  // Align with PDF.js visible viewport (CropBox when defined, otherwise MediaBox)
+  const cropBox = page.getCropBox();
+  const fallbackSize = page.getSize();
+  const originX = Number.isFinite(cropBox.x) ? cropBox.x : 0;
+  const originY = Number.isFinite(cropBox.y) ? cropBox.y : 0;
+  const pageWidth = cropBox.width > 0 ? cropBox.width : fallbackSize.width;
+  const pageHeight = cropBox.height > 0 ? cropBox.height : fallbackSize.height;
+
   const bg = parseHexColor(edit.backgroundColor || '#FFFFFF');
   const textColor = parseHexColor(edit.color || '#111827');
 
@@ -211,14 +231,14 @@ function drawEditOnPdfPage(
     for (const r of rectsToMask) {
       const padX = 1.5;
       const padY = 1.5;
-      const rectX = Math.max(0, r.x * pageWidth - padX);
-      const rectW = Math.min(pageWidth - rectX, r.width * pageWidth + padX * 2);
+      const localRectX = Math.max(0, r.x * pageWidth - padX);
+      const rectW = Math.min(pageWidth - localRectX, r.width * pageWidth + padX * 2);
       const rectH = Math.max(4, r.height * pageHeight + padY * 2);
-      const rectY = Math.max(0, pageHeight - (r.y + r.height) * pageHeight - padY);
+      const localRectY = Math.max(0, pageHeight - (r.y + r.height) * pageHeight - padY);
 
       page.drawRectangle({
-        x: rectX,
-        y: rectY,
+        x: originX + localRectX,
+        y: originY + localRectY,
         width: rectW,
         height: rectH,
         color: rgb(bg.r, bg.g, bg.b),
@@ -231,22 +251,23 @@ function drawEditOnPdfPage(
     return;
   }
 
-  // 2. Render formatted, wrapped Unicode text in exact PDF coordinates
+  // 2. Render formatted, wrapped Unicode text in exact CropBox-aligned PDF coordinates
   const fontSize = Math.max(6, Math.min(72, edit.fontSize || 12));
   const lineHeightMultiplier = Math.max(1.05, Math.min(2.2, edit.lineHeight || 1.25));
   const lineStep = fontSize * lineHeightMultiplier;
 
-  const boxX = Math.max(4, edit.x * pageWidth);
-  const boxWidth = Math.max(36, Math.min(pageWidth - boxX - 4, edit.width * pageWidth));
-  const topPdfY = pageHeight - edit.y * pageHeight;
+  const localBoxX = Math.max(4, edit.x * pageWidth);
+  const boxX = originX + localBoxX;
+  const boxWidth = Math.max(36, Math.min(pageWidth - localBoxX - 4, edit.width * pageWidth));
+  const topPdfY = originY + pageHeight - edit.y * pageHeight;
 
   const lines = wrapTextToWidth(edit.text, font, fontSize, boxWidth);
 
-  // Baseline for first line starts ~0.82 * fontSize below top edge of text box
+  // Baseline for first line starts ~0.85 * fontSize below top edge of text box
   let currentBaselineY = topPdfY - fontSize * 0.85;
 
   for (const line of lines) {
-    if (currentBaselineY < 6) break;
+    if (currentBaselineY < originY + 6) break;
 
     const lineWidth = measureTextWidthSafe(font, line, fontSize);
     let drawX = boxX;
@@ -266,7 +287,10 @@ function drawEditOnPdfPage(
       });
 
       if (edit.underline) {
-        const underlineY = Math.max(2, currentBaselineY - Math.max(1.2, fontSize * 0.12));
+        const underlineY = Math.max(
+          originY + 2,
+          currentBaselineY - Math.max(1.2, fontSize * 0.12)
+        );
         page.drawLine({
           start: { x: drawX, y: underlineY },
           end: { x: drawX + lineWidth, y: underlineY },

@@ -1,6 +1,7 @@
 import { createEmptyMatter, DEFAULT_SETTINGS } from '../../data/initialWorkspace';
-import { LegalDocument } from '../../types/workspace';
-import { WorkspaceRepository, WorkspaceSnapshot } from './workspaceRepository';
+import { LegalDocument, MatterWorkspace } from '../../types/workspace';
+import { migrateLegacySharedCanvas } from '../workspace/documentCanvasUtils';
+import { DeleteDocumentOptions, WorkspaceRepository, WorkspaceSnapshot } from './workspaceRepository';
 
 const STORAGE_KEY_PREFIX = 'lawyer_text_workspace_v3_';
 
@@ -29,16 +30,22 @@ export class LocalWorkspaceRepository implements WorkspaceRepository {
           Array.isArray(parsed.matter.documents) &&
           (!parsed.matter.ownerId || parsed.matter.ownerId === userId)
         ) {
+          const settings = { ...DEFAULT_SETTINGS, ...(parsed.settings ?? {}) };
+          const rawMatter: MatterWorkspace = {
+            ...createEmptyMatter(userId),
+            ...parsed.matter,
+            ownerId: userId,
+            closedDocuments: Array.isArray(parsed.matter.closedDocuments)
+              ? parsed.matter.closedDocuments
+              : [],
+            canvasesByDocId:
+              parsed.matter.canvasesByDocId && typeof parsed.matter.canvasesByDocId === 'object'
+                ? parsed.matter.canvasesByDocId
+                : {},
+          };
           return {
-            matter: {
-              ...createEmptyMatter(userId),
-              ...parsed.matter,
-              ownerId: userId,
-              closedDocuments: Array.isArray(parsed.matter.closedDocuments)
-                ? parsed.matter.closedDocuments
-                : [],
-            },
-            settings: { ...DEFAULT_SETTINGS, ...(parsed.settings ?? {}) },
+            matter: migrateLegacySharedCanvas(rawMatter, settings.showGridDots),
+            settings,
           };
         }
       }
@@ -57,10 +64,13 @@ export class LocalWorkspaceRepository implements WorkspaceRepository {
     try {
       const scopedSnapshot: WorkspaceSnapshot = {
         ...snapshot,
-        matter: {
-          ...snapshot.matter,
-          ownerId: userId,
-        },
+        matter: migrateLegacySharedCanvas(
+          {
+            ...snapshot.matter,
+            ownerId: userId,
+          },
+          snapshot.settings.showGridDots
+        ),
       };
       localStorage.setItem(getUserStorageKey(userId), JSON.stringify(scopedSnapshot));
     } catch {
@@ -71,7 +81,8 @@ export class LocalWorkspaceRepository implements WorkspaceRepository {
   async deleteDocumentPermanently(
     userId: string,
     _projectId: string,
-    documentItem: LegalDocument
+    documentItem: LegalDocument,
+    _options?: DeleteDocumentOptions
   ): Promise<void> {
     if (userId) {
       const { pdfEditStorage, pdfStorageProvider } = await import('../storage');

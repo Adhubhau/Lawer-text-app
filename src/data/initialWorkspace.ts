@@ -28,5 +28,6 @@ export function createEmptyMatter(userId?: string | null): MatterWorkspace {
     closedDocuments: [],
     cards: [],
     links: [],
+    canvasesByDocId: {},
   };
 }

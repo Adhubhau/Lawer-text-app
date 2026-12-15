@@ -101,7 +101,11 @@ export function getConfiguredGoogleClientId(): string {
     typeof import.meta !== 'undefined' && import.meta.env
       ? (import.meta.env.VITE_GOOGLE_CLIENT_ID as string | undefined)
       : undefined;
-  return (raw ?? '').trim();
+  const trimmed = (raw ?? '').trim().replace(/^["']+|["']+$/g, '').trim();
+  if (!trimmed || trimmed.startsWith('MY_') || trimmed.startsWith('your_')) {
+    return '';
+  }
+  return trimmed;
 }
 
 export function isGoogleDriveConfigured(): boolean {

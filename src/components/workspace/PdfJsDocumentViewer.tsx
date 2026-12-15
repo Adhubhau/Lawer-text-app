@@ -250,7 +250,7 @@ const PdfPageCanvasCard: React.FC<PdfPageCanvasCardProps> = React.memo(
     );
 
     const touchSelectionTimerRef = useRef<number | null>(null);
-    const hasMeasuredPageRef = useRef<boolean>(false);
+    const measuredBaseSizeRef = useRef<{ width: number; height: number } | null>(null);
 
     useEffect(() => {
       return () => {
@@ -260,13 +260,21 @@ const PdfPageCanvasCard: React.FC<PdfPageCanvasCardProps> = React.memo(
       };
     }, []);
 
-    // Keep placeholder size updated with scale before page renders (and re-scale measured pages smoothly)
+    // Keep placeholder size accurately scaled on zoom changes for both unmeasured and off-window measured pages
     useEffect(() => {
-      if (renderStatus === 'idle' && !hasMeasuredPageRef.current) {
-        setPageDimensions({
-          width: Math.round(estimatedBaseWidth * scale),
-          height: Math.round(estimatedBaseWidth * scale * estimatedAspectRatio),
-        });
+      if (renderStatus === 'idle') {
+        const base = measuredBaseSizeRef.current;
+        const nextWidth = base
+          ? Math.max(1, Math.floor(base.width * scale))
+          : Math.round(estimatedBaseWidth * scale);
+        const nextHeight = base
+          ? Math.max(1, Math.floor(base.height * scale))
+          : Math.round(estimatedBaseWidth * scale * estimatedAspectRatio);
+        setPageDimensions((prev) =>
+          prev.width === nextWidth && prev.height === nextHeight
+            ? prev
+            : { width: nextWidth, height: nextHeight }
+        );
       }
     }, [estimatedAspectRatio, estimatedBaseWidth, renderStatus, scale]);
 
@@ -344,7 +352,11 @@ const PdfPageCanvasCard: React.FC<PdfPageCanvasCardProps> = React.memo(
           const viewport = page.getViewport({ scale });
           const cssWidth = Math.max(1, Math.floor(viewport.width));
           const cssHeight = Math.max(1, Math.floor(viewport.height));
-          hasMeasuredPageRef.current = true;
+          const safeScale = Math.max(0.1, scale);
+          measuredBaseSizeRef.current = {
+            width: viewport.width / safeScale,
+            height: viewport.height / safeScale,
+          };
           setPageDimensions((prev) =>
             prev.width === cssWidth && prev.height === cssHeight
               ? prev
@@ -996,7 +1008,6 @@ export const PdfJsDocumentViewer: React.FC<PdfJsDocumentViewerProps> = ({
             width: Math.max(100, baseViewport.width),
             height: Math.max(100, baseViewport.height),
           });
-          firstPage.cleanup();
         } catch {
           // Keep standard US Letter fallback aspect ratio
         }

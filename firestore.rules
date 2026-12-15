@@ -161,6 +161,34 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidDocumentCanvas(data, projectId, documentId) {
+      return data.keys().hasAll([
+          'ownerId', 'projectId', 'canvasId', 'documentId',
+          'panX', 'panY', 'zoomPercent', 'showGridDots', 'backgroundTone',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'projectId', 'canvasId', 'documentId', 'driveFileId',
+          'panX', 'panY', 'zoomPercent', 'showGridDots', 'backgroundTone',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && isValidId(data.projectId)
+        && data.projectId == projectId
+        && isValidId(data.canvasId)
+        && isValidId(data.documentId)
+        && data.documentId == documentId
+        && (!('driveFileId' in data) || isOptionalDriveId(data.driveFileId))
+        && data.panX is number && data.panX >= -50000 && data.panX <= 50000
+        && data.panY is number && data.panY >= -50000 && data.panY <= 50000
+        && data.zoomPercent is int && data.zoomPercent >= 40 && data.zoomPercent <= 150
+        && data.showGridDots is bool
+        && data.backgroundTone is string && data.backgroundTone in ['default', 'warm', 'plain']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     function isValidNoteCard(data, projectId) {
       return data.keys().hasAll([
           'ownerId', 'projectId', 'cardType', 'posX', 'posY', 'width',
@@ -169,7 +197,7 @@ service cloud.firestore {
           'highlightedBorder', 'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
-          'ownerId', 'projectId', 'cardType', 'posX', 'posY', 'width',
+          'ownerId', 'projectId', 'documentId', 'cardType', 'posX', 'posY', 'width',
           'badgeText', 'badgeTone', 'categoryLabel', 'title', 'body', 'bullets',
           'footerMeta', 'sourceDocumentId', 'sourcePageNumber', 'sourceParagraphId',
           'highlightedBorder', 'createdAt', 'updatedAt'
@@ -178,6 +206,7 @@ service cloud.firestore {
         && data.ownerId == request.auth.uid
         && isValidId(data.projectId)
         && data.projectId == projectId
+        && (!('documentId' in data) || isOptionalValidId(data.documentId))
         && data.cardType is string && data.cardType in ['excerpt', 'sticky', 'editable_note']
         && data.posX is number && data.posX >= -10000 && data.posX <= 10000
         && data.posY is number && data.posY >= -10000 && data.posY <= 10000
@@ -204,13 +233,14 @@ service cloud.firestore {
           'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
-          'ownerId', 'projectId', 'fromCardId', 'toCardId', 'color', 'dashed',
+          'ownerId', 'projectId', 'documentId', 'fromCardId', 'toCardId', 'color', 'dashed',
           'createdAt', 'updatedAt'
         ])
         && isValidId(data.ownerId)
         && data.ownerId == request.auth.uid
         && isValidId(data.projectId)
         && data.projectId == projectId
+        && (!('documentId' in data) || isOptionalValidId(data.documentId))
         && isValidId(data.fromCardId)
         && isValidId(data.toCardId)
         && data.fromCardId != data.toCardId
@@ -264,6 +294,7 @@ service cloud.firestore {
 
       allow create: if isSignedIn()
         && isValidId(projectId)
+        && (!projectId.matches('^ws_.*$') || projectId == ('ws_' + request.auth.uid))
         && isValidProject(incoming())
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
@@ -333,6 +364,61 @@ service cloud.firestore {
                 'updatedAt'
               ])
               // Never silently overwrite or delete an already-attached original Google Drive file ID
+              && (!('driveFileId' in existing()) || existing().driveFileId == '' || ('driveFileId' in incoming() && incoming().driveFileId == existing().driveFileId))
+            )
+          );
+
+        allow delete: if isSignedIn()
+          && isValidId(projectId)
+          && isValidId(documentId)
+          && existing().ownerId == request.auth.uid
+          && isProjectOwner(projectId);
+      }
+
+      // -----------------------------------------------------------------------
+      // Subcollection: /projects/{projectId}/canvases/{documentId}
+      // Strict 1-to-1 per-PDF independent Research Canvas state
+      // -----------------------------------------------------------------------
+      match /canvases/{documentId} {
+        allow get: if isSignedIn()
+          && isValidId(projectId)
+          && isValidId(documentId)
+          && isProjectOwner(projectId)
+          && (resource == null || existing().ownerId == request.auth.uid);
+
+        allow list: if isSignedIn()
+          && isValidId(projectId)
+          && existing().ownerId == request.auth.uid
+          && isProjectOwner(projectId);
+
+        allow create: if isSignedIn()
+          && isValidId(projectId)
+          && isValidId(documentId)
+          && isValidDocumentCanvas(incoming(), projectId, documentId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && isProjectOwner(projectId);
+
+        allow update: if isSignedIn()
+          && isValidId(projectId)
+          && isValidId(documentId)
+          && isValidDocumentCanvas(incoming(), projectId, documentId)
+          && existing().ownerId == request.auth.uid
+          && incoming().ownerId == existing().ownerId
+          && incoming().projectId == existing().projectId
+          && incoming().canvasId == existing().canvasId
+          && incoming().documentId == existing().documentId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && isProjectOwner(projectId)
+          && (
+            // Action: Update canvas viewport pan/zoom or background/grid preferences
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'panX', 'panY', 'zoomPercent', 'showGridDots', 'backgroundTone', 'updatedAt'
+            ]) ||
+            // Action: Attach Google Drive file ID once synced (never silently overwrite existing ID)
+            (
+              incoming().diff(existing()).affectedKeys().hasOnly(['driveFileId', 'updatedAt'])
               && (!('driveFileId' in existing()) || existing().driveFileId == '' || ('driveFileId' in incoming() && incoming().driveFileId == existing().driveFileId))
             )
           );
@@ -421,6 +507,7 @@ service cloud.firestore {
           && incoming().cardType == existing().cardType
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
+          && (!('documentId' in existing()) || existing().documentId == '' || ('documentId' in incoming() && incoming().documentId == existing().documentId))
           && isProjectOwner(projectId)
           && (
             // Action: Reposition or resize card on canvas
@@ -429,7 +516,9 @@ service cloud.firestore {
             incoming().diff(existing()).affectedKeys().hasOnly([
               'badgeText', 'badgeTone', 'categoryLabel', 'title', 'body',
               'bullets', 'footerMeta', 'highlightedBorder', 'updatedAt'
-            ])
+            ]) ||
+            // Action: One-time safe migration assigning an unowned legacy note to its PDF documentId
+            incoming().diff(existing()).affectedKeys().hasOnly(['documentId', 'updatedAt'])
           );
 
         allow delete: if isSignedIn()
@@ -475,8 +564,12 @@ service cloud.firestore {
           && incoming().toCardId == existing().toCardId
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
+          && (!('documentId' in existing()) || existing().documentId == '' || ('documentId' in incoming() && incoming().documentId == existing().documentId))
           && isProjectOwner(projectId)
-          && incoming().diff(existing()).affectedKeys().hasOnly(['color', 'dashed', 'updatedAt']);
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['color', 'dashed', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['documentId', 'updatedAt'])
+          );
 
         allow delete: if isSignedIn()
           && isValidId(projectId)

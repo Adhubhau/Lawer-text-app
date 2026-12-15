@@ -102,6 +102,9 @@ export const ProjectWorkspaceScreen: React.FC = () => {
       ? 'flex col-span-12 md:col-span-6 lg:col-span-6'
       : 'hidden lg:flex lg:col-span-6';
 
+  const activeDoc =
+    store.matter.documents.find((d) => d.id === store.matter.activeDocId) ?? null;
+
   return (
     <div className="h-[100dvh] flex flex-col bg-surface overflow-hidden">
       <TopToolbar
@@ -122,7 +125,7 @@ export const ProjectWorkspaceScreen: React.FC = () => {
       <MobilePaneSwitcher
         mode={responsiveMode}
         onChangeMode={setResponsiveMode}
-        cardCount={store.matter.cards.length}
+        cardCount={store.activeCanvas?.cards.length ?? 0}
         canUndo={store.canUndo}
         canRedo={store.canRedo}
         onUndo={store.undo}
@@ -163,8 +166,9 @@ export const ProjectWorkspaceScreen: React.FC = () => {
         />
 
         <ResearchCanvasPanel
-          cards={store.matter.cards}
-          links={store.matter.links}
+          activeDocId={store.matter.activeDocId}
+          activeDocFilename={activeDoc?.filename}
+          canvasState={store.activeCanvas}
           showGridDots={store.settings.showGridDots}
           focusedCardId={store.focusedCardId}
           className={canvasVisibilityClass}
@@ -174,6 +178,9 @@ export const ProjectWorkspaceScreen: React.FC = () => {
           onAddLink={store.addLink}
           onRemoveLink={store.removeLink}
           onToggleLinkStyle={store.toggleLinkStyle}
+          onUpdateViewport={store.updateCanvasViewport}
+          onUpdateSelection={store.updateCanvasSelection}
+          onUpdatePreferences={store.updateCanvasPreferences}
           onJumpToPdf={handleJumpToPdf}
         />
       </main>

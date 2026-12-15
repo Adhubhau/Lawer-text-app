@@ -9,8 +9,14 @@ import {
   LocalStorageQuotaInfo,
   pdfStorageProvider,
 } from '../../services/storage';
+import { DeleteDocumentOptions } from '../../services/repository/workspaceRepository';
+import {
+  getAllRetainedCanvasCardsAndLinks,
+  getCanvasSummaryForDoc,
+} from '../../services/workspace/documentCanvasUtils';
 import {
   AnnotationColor,
+  CanvasCard,
   DocumentPage,
   LegalDocument,
   MatterWorkspace,
@@ -42,40 +48,71 @@ interface WorkspaceDialogsProps {
   onRenameDocument: (docId: string, nextFilename: string) => void;
   onRequestRemoveDoc: (doc: LegalDocument) => void;
   onCloseDocumentTab: (docId: string) => void;
-  onDeleteDocumentPermanently: (docId: string) => Promise<void>;
+  onDeleteDocumentPermanently: (docId: string, options?: DeleteDocumentOptions) => Promise<void>;
   onUpdateSettings: (patch: Partial<WorkspaceSettings>) => void;
   onResetWorkspace: () => void;
 }
 
-function buildMarkdownBrief(matter: MatterWorkspace): string {
-  const lines: string[] = [];
-  lines.push(`# ${matter.title}`);
-  lines.push(`${matter.court}`);
-  lines.push('');
-  lines.push('## Authorities Referenced');
-  for (const doc of matter.documents) {
-    lines.push(`- **${doc.filename}** (${doc.totalPages} pages)`);
-  }
-  lines.push('');
-  lines.push('## Research Canvas Cards & Submissions');
-  for (const card of matter.cards) {
+function appendCardsToMarkdown(lines: string[], cards: CanvasCard[]): void {
+  for (const card of cards) {
     if (card.type === 'excerpt') {
-      lines.push(`### ${card.badgeText ?? 'Excerpt'} — ${card.categoryLabel ?? ''}`);
+      lines.push(`#### ${card.badgeText ?? 'Excerpt'} — ${card.categoryLabel ?? ''}`);
       lines.push(`> ${card.body ?? ''}`);
       if (card.footerMeta) lines.push(`*Source: ${card.footerMeta}*`);
       lines.push('');
     } else if (card.type === 'sticky') {
-      lines.push(`### Note: ${card.title ?? 'Sticky Note'}`);
+      lines.push(`#### Note: ${card.title ?? 'Sticky Note'}`);
       lines.push(`${card.body ?? ''}`);
       lines.push('');
     } else if (card.type === 'editable_note') {
-      lines.push(`### ${card.title ?? 'Written Submissions'}`);
+      lines.push(`#### ${card.title ?? 'Written Submissions'}`);
       for (const b of card.bullets ?? []) {
         lines.push(`- ${b}`);
       }
       lines.push('');
     }
   }
+}
+
+function buildMarkdownBrief(matter: MatterWorkspace): string {
+  const lines: string[] = [];
+  lines.push(`# ${matter.title}`);
+  if (matter.court) lines.push(`${matter.court}`);
+  lines.push('');
+  lines.push('## Authorities Referenced');
+  const allDocs = [...matter.documents, ...(matter.closedDocuments ?? [])];
+  for (const doc of allDocs) {
+    lines.push(`- **${doc.filename}** (${doc.totalPages} pages)`);
+  }
+  lines.push('');
+  lines.push('## Research Canvases by PDF Document');
+
+  const docNameById = new Map<string, string>();
+  for (const doc of allDocs) {
+    docNameById.set(doc.id, doc.filename);
+  }
+
+  const canvasEntries = Object.entries(matter.canvasesByDocId ?? {}).filter(
+    ([, canvas]) => canvas && canvas.cards.length > 0
+  );
+
+  if (canvasEntries.length === 0 && matter.cards.length > 0) {
+    appendCardsToMarkdown(lines, matter.cards);
+  } else {
+    for (const [docId, canvas] of canvasEntries) {
+      const heading = docNameById.get(docId) ?? `Archived Canvas (${docId})`;
+      lines.push(`### ${heading}`);
+      lines.push('');
+      appendCardsToMarkdown(lines, canvas.cards);
+    }
+  }
+
+  if (matter.legacySharedCanvas && matter.legacySharedCanvas.cards.length > 0) {
+    lines.push('### Preserved Legacy Notes');
+    lines.push('');
+    appendCardsToMarkdown(lines, matter.legacySharedCanvas.cards);
+  }
+
   return lines.join('\n');
 }
 
@@ -125,6 +162,7 @@ export const WorkspaceDialogs: React.FC<WorkspaceDialogsProps> = ({
   const [deleteDocError, setDeleteDocError] = useState<string | null>(null);
   const [confirmPermanentDelete, setConfirmPermanentDelete] = useState(false);
   const [alsoDeleteFromDrive, setAlsoDeleteFromDrive] = useState(false);
+  const [alsoDeleteCanvas, setAlsoDeleteCanvas] = useState(false);
 
   const [shareRole, setShareRole] = useState<'editor' | 'annotator' | 'viewer'>('annotator');
   const [copiedShare, setCopiedShare] = useState(false);
@@ -153,6 +191,7 @@ export const WorkspaceDialogs: React.FC<WorkspaceDialogsProps> = ({
       setDeleteDocError(null);
       setConfirmPermanentDelete(false);
       setAlsoDeleteFromDrive(false);
+      setAlsoDeleteCanvas(false);
     }
   }, [pendingRemoveDoc]);
 
@@ -172,6 +211,20 @@ export const WorkspaceDialogs: React.FC<WorkspaceDialogsProps> = ({
   }, [activeDialog, firebaseStatus.user?.uid, matter.documents.length, matter.closedDocuments?.length]);
 
   const markdownBrief = useMemo(() => buildMarkdownBrief(matter), [matter]);
+  const totalCanvasCounts = useMemo(() => {
+    const retained = getAllRetainedCanvasCardsAndLinks(matter);
+    return {
+      cardCount: retained.cards.length,
+      linkCount: retained.links.length,
+    };
+  }, [matter]);
+  const pendingDocCanvasSummary = useMemo(
+    () =>
+      pendingRemoveDoc
+        ? getCanvasSummaryForDoc(matter, pendingRemoveDoc.id)
+        : { cardCount: 0, linkCount: 0 },
+    [matter, pendingRemoveDoc]
+  );
 
   useEffect(() => {
     if (!activeDialog) return;
@@ -1068,7 +1121,7 @@ export const WorkspaceDialogs: React.FC<WorkspaceDialogsProps> = ({
                       Close Tab Only
                     </div>
                     <div className="text-body-sm text-on-surface-variant mt-0.5">
-                      Removes this PDF from your open reader tabs while keeping the local PDF file on this device and its Firestore metadata.
+                      Removes this PDF from your open reader tabs while preserving its local PDF file, Firestore metadata, and dedicated Research Canvas so everything restores when reopened.
                     </div>
                   </div>
                   <Button
@@ -1095,7 +1148,7 @@ export const WorkspaceDialogs: React.FC<WorkspaceDialogsProps> = ({
                       Delete Document Permanently
                     </div>
                     <div className="text-body-sm text-on-surface-variant mt-0.5">
-                      Permanently deletes this PDF from this browser&apos;s local storage (IndexedDB) and removes its Firestore metadata. This action cannot be undone.
+                      Permanently deletes this PDF from this browser&apos;s local storage (IndexedDB) and removes its Firestore metadata. You can choose whether to preserve or delete its Research Canvas data below.
                     </div>
                   </div>
                   {!confirmPermanentDelete && (
@@ -1115,6 +1168,26 @@ export const WorkspaceDialogs: React.FC<WorkspaceDialogsProps> = ({
 
                 {confirmPermanentDelete && (
                   <div className="pt-2 border-t border-error/25 flex flex-col gap-2.5">
+                    <label className="flex items-start gap-2 text-body-sm text-on-surface cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={alsoDeleteCanvas}
+                        disabled={deletingDoc}
+                        onChange={(e) => setAlsoDeleteCanvas(e.target.checked)}
+                        className="mt-0.5 w-4 h-4 accent-error cursor-pointer shrink-0"
+                      />
+                      <span>
+                        Also permanently delete this PDF&apos;s independent Research Canvas (
+                        <span className="font-mono">
+                          {pendingDocCanvasSummary.cardCount}{' '}
+                          {pendingDocCanvasSummary.cardCount === 1 ? 'card' : 'cards'} ·{' '}
+                          {pendingDocCanvasSummary.linkCount}{' '}
+                          {pendingDocCanvasSummary.linkCount === 1 ? 'link' : 'links'}
+                        </span>
+                        ). Leave unchecked to preserve your canvas notes and connections.
+                      </span>
+                    </label>
+
                     {(pendingRemoveDoc.driveFileId || pendingRemoveDoc.editedDriveFileId) && (
                       <label className="flex items-start gap-2 text-body-sm text-on-surface cursor-pointer">
                         <input
@@ -1169,9 +1242,12 @@ export const WorkspaceDialogs: React.FC<WorkspaceDialogsProps> = ({
                                   });
                                 }
                               }
-                              await onDeleteDocumentPermanently(pendingRemoveDoc.id);
+                              await onDeleteDocumentPermanently(pendingRemoveDoc.id, {
+                                deleteCanvas: alsoDeleteCanvas,
+                              });
                               setConfirmPermanentDelete(false);
                               setAlsoDeleteFromDrive(false);
+                              setAlsoDeleteCanvas(false);
                               onClose();
                             } catch (err) {
                               setDeleteDocError(
@@ -1199,6 +1275,7 @@ export const WorkspaceDialogs: React.FC<WorkspaceDialogsProps> = ({
                   onClick={() => {
                     setDeleteDocError(null);
                     setConfirmPermanentDelete(false);
+                    setAlsoDeleteCanvas(false);
                     onClose();
                   }}
                 >
@@ -1213,8 +1290,8 @@ export const WorkspaceDialogs: React.FC<WorkspaceDialogsProps> = ({
               <div>
                 <div className="font-title text-title-sm text-primary">{matter.title}</div>
                 <div className="font-mono text-mono-sm text-on-surface-variant mt-0.5 tabular-nums">
-                  {matter.documents.length} Authorities · {matter.cards.length} Canvas Cards ·{' '}
-                  {matter.links.length} Citation Links
+                  {matter.documents.length} Open Authorities · {totalCanvasCounts.cardCount} Canvas
+                  Cards · {totalCanvasCounts.linkCount} Citation Links
                 </div>
               </div>
 
@@ -1282,8 +1359,8 @@ export const WorkspaceDialogs: React.FC<WorkspaceDialogsProps> = ({
             <div className="flex flex-col gap-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="font-body text-body-sm text-on-surface-variant">
-                  Compiled from {matter.cards.length} canvas cards and {matter.documents.length}{' '}
-                  PDF authorities.
+                  Compiled from {totalCanvasCounts.cardCount} canvas cards across{' '}
+                  {matter.documents.length + (matter.closedDocuments?.length ?? 0)} PDF authorities.
                 </span>
                 <div className="flex flex-wrap items-center gap-2">
                   <Button

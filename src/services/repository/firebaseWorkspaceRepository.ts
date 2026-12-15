@@ -16,8 +16,10 @@ import { createEmptyMatter, createUserProjectId } from '../../data/initialWorksp
 import {
   CanvasCard,
   CanvasLink,
+  DocumentCanvasState,
   DocumentUploadStatus,
   LegalDocument,
+  MatterWorkspace,
 } from '../../types/workspace';
 import {
   auth,
@@ -27,8 +29,19 @@ import {
   OperationType,
 } from '../firebase/firebaseApp';
 import { isLocalIndexedDbPath, pdfEditStorage, pdfStorageProvider } from '../storage';
+import {
+  createDocumentCanvasId,
+  createEmptyDocumentCanvas,
+  getAllRetainedCanvasCardsAndLinks,
+  migrateLegacySharedCanvas,
+  normalizeCanvasViewport,
+} from '../workspace/documentCanvasUtils';
 import { LocalWorkspaceRepository } from './localWorkspaceRepository';
-import { WorkspaceRepository, WorkspaceSnapshot } from './workspaceRepository';
+import {
+  DeleteDocumentOptions,
+  WorkspaceRepository,
+  WorkspaceSnapshot,
+} from './workspaceRepository';
 
 const SAFE_ID_PATTERN = /^[a-zA-Z0-9_-]{1,128}$/;
 
@@ -81,12 +94,235 @@ function sanitizeDriveIdList(raw: unknown, excludeId?: string): string[] {
   return result;
 }
 
+function sanitizeDocumentIcon(raw: unknown): 'picture_as_pdf' | 'description' | 'gavel' {
+  if (raw === 'description' || raw === 'gavel') return raw;
+  return 'picture_as_pdf';
+}
+
+function sanitizeHighlightColor(raw: unknown): 'amber' | 'blue' | 'emerald' | 'rose' {
+  if (raw === 'blue' || raw === 'emerald' || raw === 'rose') return raw;
+  return 'amber';
+}
+
+function sanitizeCardType(raw: unknown): 'excerpt' | 'sticky' | 'editable_note' {
+  if (raw === 'excerpt' || raw === 'sticky') return raw;
+  return 'editable_note';
+}
+
+function sanitizeBadgeTone(raw: unknown): 'blue' | 'emerald' | 'rose' | 'amber' | 'neutral' {
+  if (raw === 'blue' || raw === 'emerald' || raw === 'rose' || raw === 'amber') return raw;
+  return 'neutral';
+}
+
+export interface FirestoreProjectCreatePayload {
+  ownerId: string;
+  title: string;
+  court: string;
+  activeDocId: string;
+  autoSave: boolean;
+  showGridDots: boolean;
+  defaultHighlightColor: 'amber' | 'blue' | 'emerald' | 'rose';
+  createdAt: unknown;
+  updatedAt: unknown;
+}
+
+export interface FirestoreProjectUpdatePlan {
+  titleCourtUpdate: { title: string; court: string; updatedAt: unknown } | null;
+  activeDocUpdate: { activeDocId: string; updatedAt: unknown } | null;
+  preferencesUpdate: {
+    autoSave: boolean;
+    showGridDots: boolean;
+    defaultHighlightColor: 'amber' | 'blue' | 'emerald' | 'rose';
+    updatedAt: unknown;
+  } | null;
+}
+
+/**
+ * Pure, deterministic mapper for creating a `/projects/{projectId}` document.
+ * Guarantees every field, type, and length strictly satisfies `isValidProject()` in `firestore.rules`.
+ */
+export function buildFirestoreProjectCreatePayload(
+  userId: string,
+  snapshot: WorkspaceSnapshot,
+  timestampValue: unknown
+): FirestoreProjectCreatePayload {
+  const safeTitle = (
+    typeof snapshot.matter.title === 'string' && snapshot.matter.title.trim()
+      ? snapshot.matter.title.trim()
+      : 'Untitled Legal Matter'
+  ).slice(0, 200);
+  const safeCourt = (typeof snapshot.matter.court === 'string' ? snapshot.matter.court : '').slice(
+    0,
+    200
+  );
+  const safeActiveDoc =
+    typeof snapshot.matter.activeDocId === 'string' && snapshot.matter.activeDocId
+      ? sanitizeId(snapshot.matter.activeDocId, '')
+      : '';
+  const safeHighlightColor = sanitizeHighlightColor(snapshot.settings.defaultHighlightColor);
+
+  return {
+    ownerId: userId,
+    title: safeTitle,
+    court: safeCourt,
+    activeDocId: safeActiveDoc,
+    autoSave: Boolean(snapshot.settings.autoSave),
+    showGridDots: Boolean(snapshot.settings.showGridDots),
+    defaultHighlightColor: safeHighlightColor,
+    createdAt: timestampValue,
+    updatedAt: timestampValue,
+  };
+}
+
+/**
+ * Builds distinct action-scoped update payloads for `/projects/{projectId}` matching
+ * the 3 allowed `affectedKeys().hasOnly(...)` branches in `firestore.rules`.
+ */
+export function buildFirestoreProjectUpdatePayloads(
+  existingProjectData: Record<string, unknown>,
+  snapshot: WorkspaceSnapshot,
+  timestampValue: unknown
+): FirestoreProjectUpdatePlan {
+  const nextTitle = (
+    typeof snapshot.matter.title === 'string' && snapshot.matter.title.trim()
+      ? snapshot.matter.title.trim()
+      : 'Untitled Legal Matter'
+  ).slice(0, 200);
+  const nextCourt = (typeof snapshot.matter.court === 'string' ? snapshot.matter.court : '').slice(
+    0,
+    200
+  );
+  const safeActiveDoc =
+    typeof snapshot.matter.activeDocId === 'string' && snapshot.matter.activeDocId
+      ? sanitizeId(snapshot.matter.activeDocId, '')
+      : '';
+  const safeAutoSave = Boolean(snapshot.settings.autoSave);
+  const safeShowGridDots = Boolean(snapshot.settings.showGridDots);
+  const safeHighlightColor = sanitizeHighlightColor(snapshot.settings.defaultHighlightColor);
+
+  return {
+    titleCourtUpdate:
+      existingProjectData.title !== nextTitle || existingProjectData.court !== nextCourt
+        ? {
+            title: nextTitle,
+            court: nextCourt,
+            updatedAt: timestampValue,
+          }
+        : null,
+    activeDocUpdate:
+      existingProjectData.activeDocId !== safeActiveDoc
+        ? {
+            activeDocId: safeActiveDoc,
+            updatedAt: timestampValue,
+          }
+        : null,
+    preferencesUpdate:
+      existingProjectData.autoSave !== safeAutoSave ||
+      existingProjectData.showGridDots !== safeShowGridDots ||
+      existingProjectData.defaultHighlightColor !== safeHighlightColor
+        ? {
+            autoSave: safeAutoSave,
+            showGridDots: safeShowGridDots,
+            defaultHighlightColor: safeHighlightColor,
+            updatedAt: timestampValue,
+          }
+        : null,
+  };
+}
+
+export interface DocumentCanvasPayloadPlan {
+  createPayload: Record<string, unknown> | null;
+  viewportPrefsUpdate: Record<string, unknown> | null;
+  driveLinkUpdate: Record<string, unknown> | null;
+}
+
+/**
+ * Pure, deterministic mapper from a per-PDF DocumentCanvasState to Firestore
+ * `/projects/{projectId}/canvases/{documentId}` payloads matching `isValidDocumentCanvas()`.
+ */
+export function buildFirestoreDocumentCanvasPayload(
+  userId: string,
+  projectId: string,
+  canvas: DocumentCanvasState,
+  existingCanvas: Record<string, unknown> | undefined,
+  defaultShowGridDots: boolean,
+  timestampValue: unknown
+): DocumentCanvasPayloadPlan {
+  const safeDocId = sanitizeId(canvas.documentId, 'doc-item');
+  const safeCanvasId = sanitizeId(canvas.canvasId || createDocumentCanvasId(safeDocId), `canvas_${safeDocId}`);
+  const safeDriveFileId = sanitizeDriveId(canvas.driveFileId);
+  const vp = normalizeCanvasViewport(canvas.viewport);
+  const safeShowGridDots =
+    typeof canvas.preferences?.showGridDots === 'boolean'
+      ? canvas.preferences.showGridDots
+      : Boolean(defaultShowGridDots);
+  const safeBackgroundTone: 'default' | 'warm' | 'plain' =
+    canvas.preferences?.backgroundTone === 'warm' || canvas.preferences?.backgroundTone === 'plain'
+      ? canvas.preferences.backgroundTone
+      : 'default';
+
+  if (!existingCanvas) {
+    const createPayload: Record<string, unknown> = {
+      ownerId: userId,
+      projectId,
+      canvasId: safeCanvasId,
+      documentId: safeDocId,
+      panX: vp.x,
+      panY: vp.y,
+      zoomPercent: vp.zoomPercent,
+      showGridDots: safeShowGridDots,
+      backgroundTone: safeBackgroundTone,
+      createdAt: timestampValue,
+      updatedAt: timestampValue,
+    };
+    if (safeDriveFileId) {
+      createPayload.driveFileId = safeDriveFileId;
+    }
+    return {
+      createPayload,
+      viewportPrefsUpdate: null,
+      driveLinkUpdate: null,
+    };
+  }
+
+  const existingDriveId = sanitizeDriveId(existingCanvas.driveFileId);
+  const viewportPrefsChanged =
+    Number(existingCanvas.panX ?? 12) !== vp.x ||
+    Number(existingCanvas.panY ?? 12) !== vp.y ||
+    Number(existingCanvas.zoomPercent ?? 85) !== vp.zoomPercent ||
+    Boolean(existingCanvas.showGridDots) !== safeShowGridDots ||
+    (existingCanvas.backgroundTone ?? 'default') !== safeBackgroundTone;
+
+  const shouldAttachDriveId = !existingDriveId && Boolean(safeDriveFileId);
+
+  return {
+    createPayload: null,
+    viewportPrefsUpdate: viewportPrefsChanged
+      ? {
+          panX: vp.x,
+          panY: vp.y,
+          zoomPercent: vp.zoomPercent,
+          showGridDots: safeShowGridDots,
+          backgroundTone: safeBackgroundTone,
+          updatedAt: timestampValue,
+        }
+      : null,
+    driveLinkUpdate: shouldAttachDriveId
+      ? {
+          driveFileId: safeDriveFileId,
+          updatedAt: timestampValue,
+        }
+      : null,
+  };
+}
+
 export interface DocumentMetadataPayloadPair {
   createPayload: Record<string, unknown>;
   updatePayload: Record<string, unknown>;
   metaChanged: boolean;
   pageChanged: boolean;
   safeCurrentPage: number;
+  requiresPageClampFirst: boolean;
 }
 
 /**
@@ -101,7 +337,8 @@ export function buildFirestoreDocumentMetadataPayload(
   existingDoc: Record<string, unknown> | undefined,
   timestampValue: unknown
 ): DocumentMetadataPayloadPair {
-  const safeFilename = (documentItem.filename || 'Document.pdf').slice(0, 200);
+  const safeFilename = (documentItem.filename?.trim() || 'Document.pdf').slice(0, 200);
+  const safeIcon = sanitizeDocumentIcon(documentItem.icon);
   const safeTotalPages = clamp(Math.round(documentItem.totalPages || 1), 1, 5000);
   const safeCurrentPage = clamp(
     Math.round(documentItem.currentPage || 1),
@@ -147,7 +384,7 @@ export function buildFirestoreDocumentMetadataPayload(
       ownerId: userId,
       projectId,
       filename: safeFilename,
-      icon: documentItem.icon,
+      icon: safeIcon,
       storagePath: safeStoragePath,
       totalPages: safeTotalPages,
       currentPage: safeCurrentPage,
@@ -173,6 +410,7 @@ export function buildFirestoreDocumentMetadataPayload(
       metaChanged: true,
       pageChanged: false,
       safeCurrentPage,
+      requiresPageClampFirst: false,
     };
   }
 
@@ -181,8 +419,11 @@ export function buildFirestoreDocumentMetadataPayload(
   const resolvedDriveFileId = existingDriveId || safeDriveFileId;
   const resolvedDriveFolderId =
     safeDriveFolderId || sanitizeDriveId(existingDoc.driveFolderId);
-  const resolvedFileSize =
-    safeFileSize > 0 ? safeFileSize : Number(existingDoc.fileSize ?? 0);
+  const resolvedFileSize = clamp(
+    Math.round(safeFileSize > 0 ? safeFileSize : Number(existingDoc.fileSize ?? 0)),
+    0,
+    104857600
+  );
   const resolvedMimeType =
     safeMimeType || (existingDoc.mimeType === 'application/pdf' ? 'application/pdf' : '');
   const resolvedUploadedAt = safeUploadedAt || sanitizeIsoString(existingDoc.uploadedAt);
@@ -210,10 +451,16 @@ export function buildFirestoreDocumentMetadataPayload(
   );
   const resolvedEditedFilename =
     safeEditedFilename || String(existingDoc.editedFilename ?? '').slice(0, 220);
-  const resolvedEditedVersionCount = Math.max(
-    safeEditedVersionCount,
-    Number(existingDoc.editedVersionCount ?? 0),
-    resolvedEditedIds.length
+  const resolvedEditedVersionCount = clamp(
+    Math.round(
+      Math.max(
+        safeEditedVersionCount,
+        Number(existingDoc.editedVersionCount ?? 0),
+        resolvedEditedIds.length
+      )
+    ),
+    0,
+    1000
   );
   const resolvedEditedUpdatedAt =
     safeEditedUpdatedAt || sanitizeIsoString(existingDoc.editedUpdatedAt);
@@ -230,7 +477,7 @@ export function buildFirestoreDocumentMetadataPayload(
 
   const metaChanged =
     existingDoc.filename !== safeFilename ||
-    existingDoc.icon !== documentItem.icon ||
+    existingDoc.icon !== safeIcon ||
     existingDoc.totalPages !== safeTotalPages ||
     (Boolean(safeStoragePath) && existingDoc.storagePath !== safeStoragePath) ||
     (Boolean(resolvedDriveFileId) && existingDriveId !== resolvedDriveFileId) ||
@@ -252,11 +499,13 @@ export function buildFirestoreDocumentMetadataPayload(
     (Boolean(resolvedEditedUpdatedAt) &&
       sanitizeIsoString(existingDoc.editedUpdatedAt) !== resolvedEditedUpdatedAt);
 
-  const pageChanged = existingDoc.currentPage !== safeCurrentPage;
+  const existingCurrentPage = Number(existingDoc.currentPage ?? 1);
+  const pageChanged = existingCurrentPage !== safeCurrentPage;
+  const requiresPageClampFirst = metaChanged && existingCurrentPage > safeTotalPages;
 
   const updatePayload: Record<string, unknown> = {
     filename: safeFilename,
-    icon: documentItem.icon,
+    icon: safeIcon,
     storagePath: safeStoragePath || String(existingDoc.storagePath ?? ''),
     totalPages: safeTotalPages,
     uploadStatus: resolvedUploadStatus,
@@ -282,6 +531,7 @@ export function buildFirestoreDocumentMetadataPayload(
     metaChanged,
     pageChanged,
     safeCurrentPage,
+    requiresPageClampFirst,
   };
 }
 
@@ -386,6 +636,7 @@ function buildFallbackDocumentFromMetadata(
 export class FirebaseWorkspaceRepository implements WorkspaceRepository {
   readonly providerName = 'firebase' as const;
   private readonly local = new LocalWorkspaceRepository();
+  private readonly inFlightSaveByUser = new Map<string, Promise<void>>();
 
   async loadWorkspace(userId: string): Promise<WorkspaceSnapshot> {
     const localSnapshot = await this.local.loadWorkspace(userId);
@@ -423,33 +674,30 @@ export class FirebaseWorkspaceRepository implements WorkspaceRepository {
         where('ownerId', '==', user.uid),
         limit(50)
       );
+      const canvasesQuery = query(
+        collection(db, 'projects', projectId, 'canvases'),
+        where('ownerId', '==', user.uid),
+        limit(60)
+      );
       const notesQuery = query(
         collection(db, 'projects', projectId, 'notes'),
         where('ownerId', '==', user.uid),
-        limit(100)
+        limit(250)
       );
       const linksQuery = query(
         collection(db, 'projects', projectId, 'links'),
         where('ownerId', '==', user.uid),
-        limit(100)
+        limit(250)
       );
 
-      const [docsSnap, notesSnap, linksSnap] = await Promise.all([
+      const [docsSnap, canvasesSnap, notesSnap, linksSnap] = await Promise.all([
         getDocs(docsQuery),
+        getDocs(canvasesQuery).catch(() => null),
         getDocs(notesQuery),
         getDocs(linksQuery),
       ]);
 
       // Reconcile remote Firestore documents with local rich pages/annotations
-      const localDocMap = new Map<string, LegalDocument>();
-      for (const d of localSnapshot.matter.documents) {
-        localDocMap.set(d.id, d);
-      }
-      const localClosedMap = new Map<string, LegalDocument>();
-      for (const d of localSnapshot.matter.closedDocuments ?? []) {
-        localClosedMap.set(d.id, d);
-      }
-
       const mergedOpenDocs: LegalDocument[] = localSnapshot.matter.documents.map((d) => ({ ...d }));
       const mergedClosedDocs: LegalDocument[] = (localSnapshot.matter.closedDocuments ?? []).map(
         (d) => ({ ...d })
@@ -539,16 +787,45 @@ export class FirebaseWorkspaceRepository implements WorkspaceRepository {
         mergedOpenDocs.push(buildFallbackDocumentFromMetadata(remoteId, data));
       }
 
+      const resolvedSettings = {
+        autoSave: Boolean(projectData.autoSave ?? localSnapshot.settings.autoSave),
+        showGridDots: Boolean(projectData.showGridDots ?? localSnapshot.settings.showGridDots),
+        defaultHighlightColor:
+          projectData.defaultHighlightColor ?? localSnapshot.settings.defaultHighlightColor,
+      };
+
+      // Map locally known cardId/linkId -> documentId to preserve per-PDF ownership if remote notes predate documentId
+      const localCardDocMap = new Map<string, string>();
+      const localLinkDocMap = new Map<string, string>();
+      for (const [docId, canvas] of Object.entries(localSnapshot.matter.canvasesByDocId ?? {})) {
+        for (const c of canvas?.cards ?? []) {
+          localCardDocMap.set(c.id, docId);
+        }
+        for (const l of canvas?.links ?? []) {
+          localLinkDocMap.set(l.id, docId);
+        }
+      }
+
       const remoteCards: CanvasCard[] = notesSnap.docs.map((d) => {
         const data = d.data();
+        const remoteDocId =
+          typeof data.documentId === 'string' && data.documentId
+            ? sanitizeId(data.documentId, '')
+            : '';
+        const sourceDocId =
+          typeof data.sourceDocumentId === 'string' && data.sourceDocumentId
+            ? sanitizeId(data.sourceDocumentId, '')
+            : '';
+        const resolvedOwnerDocId = remoteDocId || sourceDocId || localCardDocMap.get(d.id) || undefined;
         return {
           id: d.id,
-          type: data.cardType,
+          documentId: resolvedOwnerDocId,
+          type: sanitizeCardType(data.cardType),
           x: Number(data.posX ?? 24),
           y: Number(data.posY ?? 24),
           width: Number(data.width ?? 288),
           badgeText: data.badgeText || undefined,
-          badgeTone: data.badgeTone ?? 'neutral',
+          badgeTone: sanitizeBadgeTone(data.badgeTone),
           categoryLabel: data.categoryLabel || undefined,
           title: data.title || undefined,
           body: data.body || undefined,
@@ -570,8 +847,13 @@ export class FirebaseWorkspaceRepository implements WorkspaceRepository {
 
       const remoteLinks: CanvasLink[] = linksSnap.docs.map((d) => {
         const data = d.data();
+        const remoteDocId =
+          typeof data.documentId === 'string' && data.documentId
+            ? sanitizeId(data.documentId, '')
+            : '';
         return {
           id: d.id,
+          documentId: remoteDocId || localLinkDocMap.get(d.id) || undefined,
           fromCardId: data.fromCardId,
           toCardId: data.toCardId,
           color: data.color === 'blue' ? 'blue' : 'neutral',
@@ -579,37 +861,130 @@ export class FirebaseWorkspaceRepository implements WorkspaceRepository {
         };
       });
 
+      // Build per-PDF canvases from local + remote canvas metadata + remote cards/links
+      const mergedCanvasesByDocId: Record<string, DocumentCanvasState> = {};
+
+      // Start with local viewport/preferences metadata (cards/links will be populated from remote if remote has data)
+      for (const [docId, localCanvas] of Object.entries(localSnapshot.matter.canvasesByDocId ?? {})) {
+        if (!localCanvas) continue;
+        mergedCanvasesByDocId[docId] = {
+          ...localCanvas,
+          cards: remoteCards.length > 0 ? [] : localCanvas.cards,
+          links: remoteLinks.length > 0 || remoteCards.length > 0 ? [] : localCanvas.links,
+        };
+      }
+
+      // Apply remote canvas viewport/preferences/driveFileId metadata
+      if (canvasesSnap) {
+        for (const cDoc of canvasesSnap.docs) {
+          const data = cDoc.data();
+          const docId = sanitizeId(String(data.documentId || cDoc.id), cDoc.id);
+          const base =
+            mergedCanvasesByDocId[docId] ??
+            createEmptyDocumentCanvas(docId, {
+              showGridDots: resolvedSettings.showGridDots,
+            });
+          mergedCanvasesByDocId[docId] = {
+            ...base,
+            canvasId:
+              typeof data.canvasId === 'string' && data.canvasId
+                ? data.canvasId
+                : createDocumentCanvasId(docId),
+            documentId: docId,
+            driveFileId: sanitizeDriveId(data.driveFileId) || base.driveFileId,
+            viewport: normalizeCanvasViewport({
+              x: typeof data.panX === 'number' ? data.panX : base.viewport.x,
+              y: typeof data.panY === 'number' ? data.panY : base.viewport.y,
+              zoomPercent:
+                typeof data.zoomPercent === 'number' ? data.zoomPercent : base.viewport.zoomPercent,
+            }),
+            preferences: {
+              showGridDots:
+                typeof data.showGridDots === 'boolean'
+                  ? data.showGridDots
+                  : base.preferences?.showGridDots ?? resolvedSettings.showGridDots,
+              backgroundTone:
+                data.backgroundTone === 'warm' || data.backgroundTone === 'plain'
+                  ? data.backgroundTone
+                  : base.preferences?.backgroundTone ?? 'default',
+            },
+          };
+        }
+      }
+
+      // Assign document-scoped remote cards and collect any legacy unowned remote cards
+      const legacyRemoteCards: CanvasCard[] = [];
+      const cardOwnerMap = new Map<string, string>();
+      for (const card of remoteCards) {
+        if (card.documentId) {
+          if (!mergedCanvasesByDocId[card.documentId]) {
+            mergedCanvasesByDocId[card.documentId] = createEmptyDocumentCanvas(card.documentId, {
+              showGridDots: resolvedSettings.showGridDots,
+            });
+          }
+          mergedCanvasesByDocId[card.documentId].cards.push(card);
+          cardOwnerMap.set(card.id, card.documentId);
+        } else {
+          legacyRemoteCards.push(card);
+        }
+      }
+
+      const legacyRemoteLinks: CanvasLink[] = [];
+      for (const link of remoteLinks) {
+        const inferredDocId =
+          link.documentId ||
+          (cardOwnerMap.get(link.fromCardId) &&
+          cardOwnerMap.get(link.fromCardId) === cardOwnerMap.get(link.toCardId)
+            ? cardOwnerMap.get(link.fromCardId)
+            : undefined);
+        if (inferredDocId) {
+          if (!mergedCanvasesByDocId[inferredDocId]) {
+            mergedCanvasesByDocId[inferredDocId] = createEmptyDocumentCanvas(inferredDocId, {
+              showGridDots: resolvedSettings.showGridDots,
+            });
+          }
+          mergedCanvasesByDocId[inferredDocId].links.push({
+            ...link,
+            documentId: inferredDocId,
+          });
+        } else {
+          legacyRemoteLinks.push(link);
+        }
+      }
+
       const resolvedActiveDocId =
         typeof projectData.activeDocId === 'string' &&
         mergedOpenDocs.some((d) => d.id === projectData.activeDocId)
           ? projectData.activeDocId
           : mergedOpenDocs[0]?.id ?? '';
 
+      const reconstructedMatter: MatterWorkspace = {
+        ...localSnapshot.matter,
+        id: projectId,
+        ownerId: user.uid,
+        title:
+          typeof projectData.title === 'string'
+            ? projectData.title
+            : localSnapshot.matter.title,
+        court:
+          typeof projectData.court === 'string'
+            ? projectData.court
+            : localSnapshot.matter.court,
+        activeDocId: resolvedActiveDocId,
+        documents: mergedOpenDocs,
+        closedDocuments: mergedClosedDocs,
+        cards: legacyRemoteCards.length > 0 ? legacyRemoteCards : [],
+        links: legacyRemoteLinks.length > 0 ? legacyRemoteLinks : [],
+        canvasesByDocId: mergedCanvasesByDocId,
+        legacySharedCanvas:
+          legacyRemoteCards.length > 0 || legacyRemoteLinks.length > 0
+            ? { cards: legacyRemoteCards, links: legacyRemoteLinks }
+            : localSnapshot.matter.legacySharedCanvas,
+      };
+
       return {
-        matter: {
-          ...localSnapshot.matter,
-          id: projectId,
-          ownerId: user.uid,
-          title:
-            typeof projectData.title === 'string'
-              ? projectData.title
-              : localSnapshot.matter.title,
-          court:
-            typeof projectData.court === 'string'
-              ? projectData.court
-              : localSnapshot.matter.court,
-          activeDocId: resolvedActiveDocId,
-          documents: mergedOpenDocs,
-          closedDocuments: mergedClosedDocs,
-          cards: remoteCards.length > 0 ? remoteCards : localSnapshot.matter.cards,
-          links: remoteLinks.length > 0 ? remoteLinks : localSnapshot.matter.links,
-        },
-        settings: {
-          autoSave: Boolean(projectData.autoSave ?? localSnapshot.settings.autoSave),
-          showGridDots: Boolean(projectData.showGridDots ?? localSnapshot.settings.showGridDots),
-          defaultHighlightColor:
-            projectData.defaultHighlightColor ?? localSnapshot.settings.defaultHighlightColor,
-        },
+        matter: migrateLegacySharedCanvas(reconstructedMatter, resolvedSettings.showGridDots),
+        settings: resolvedSettings,
       };
     } catch (error) {
       handleFirestoreError(error, OperationType.GET, projectPath);
@@ -624,95 +999,146 @@ export class FirebaseWorkspaceRepository implements WorkspaceRepository {
       return;
     }
 
+    // Serialize saves per authenticated user so concurrent saves never race on
+    // !existingProject.exists() -> duplicate setDoc() (which hits allow update with new createdAt).
+    const previousSave = this.inFlightSaveByUser.get(user.uid) ?? Promise.resolve();
+    const runSerialized = previousSave
+      .catch(() => {})
+      .then(() => this.saveWorkspaceSerialized(user.uid, snapshot));
+
+    this.inFlightSaveByUser.set(user.uid, runSerialized);
+    try {
+      await runSerialized;
+    } finally {
+      if (this.inFlightSaveByUser.get(user.uid) === runSerialized) {
+        this.inFlightSaveByUser.delete(user.uid);
+      }
+    }
+  }
+
+  private async saveWorkspaceSerialized(
+    uid: string,
+    snapshot: WorkspaceSnapshot
+  ): Promise<void> {
+    const user = auth?.currentUser;
+    if (!db || !user || user.uid !== uid) {
+      return;
+    }
+
     const projectId = createUserProjectId(user.uid);
     const projectRef = doc(db, 'projects', projectId);
     const projectPath = `projects/${projectId}`;
+    const configSummary = getFirebaseConfigSummary();
+
+    let currentOp: OperationType = OperationType.GET;
+    let currentPath: string = projectPath;
 
     try {
+      currentOp = OperationType.GET;
+      currentPath = projectPath;
       const existingProject = await getDoc(projectRef);
-      const safeActiveDoc = snapshot.matter.activeDocId
-        ? sanitizeId(snapshot.matter.activeDocId, '')
-        : '';
 
       if (!existingProject.exists()) {
-        await setDoc(projectRef, {
-          ownerId: user.uid,
-          title: (snapshot.matter.title || 'Untitled Legal Matter').slice(0, 200),
-          court: (snapshot.matter.court || '').slice(0, 200),
-          activeDocId: safeActiveDoc,
-          autoSave: Boolean(snapshot.settings.autoSave),
-          showGridDots: Boolean(snapshot.settings.showGridDots),
-          defaultHighlightColor: snapshot.settings.defaultHighlightColor,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
+        const projectPayload = buildFirestoreProjectCreatePayload(
+          user.uid,
+          snapshot,
+          serverTimestamp()
+        );
+        // Log sanitized project payload immediately before setDoc (no tokens, credentials, or emails)
+        console.info(
+          '[LawyerText][Firestore] Creating project document:',
+          JSON.stringify({
+            firebaseProjectId: configSummary.projectId,
+            databaseId: configSummary.databaseId,
+            path: projectPath,
+            payload: {
+              ...projectPayload,
+              createdAt: '[serverTimestamp]',
+              updatedAt: '[serverTimestamp]',
+            },
+          })
+        );
+        currentOp = OperationType.CREATE;
+        currentPath = projectPath;
+        await setDoc(projectRef, projectPayload);
       } else {
         const prev = existingProject.data();
-        const nextTitle = (snapshot.matter.title || 'Untitled Legal Matter').slice(0, 200);
-        const nextCourt = (snapshot.matter.court || '').slice(0, 200);
-        if (prev.title !== nextTitle || prev.court !== nextCourt) {
-          await updateDoc(projectRef, {
-            title: nextTitle,
-            court: nextCourt,
-            updatedAt: serverTimestamp(),
-          });
+        const updates = buildFirestoreProjectUpdatePayloads(
+          prev,
+          snapshot,
+          serverTimestamp()
+        );
+        currentOp = OperationType.UPDATE;
+        currentPath = projectPath;
+        if (updates.titleCourtUpdate) {
+          await updateDoc(projectRef, updates.titleCourtUpdate);
         }
-        if (prev.activeDocId !== safeActiveDoc) {
-          await updateDoc(projectRef, {
-            activeDocId: safeActiveDoc,
-            updatedAt: serverTimestamp(),
-          });
+        if (updates.activeDocUpdate) {
+          await updateDoc(projectRef, updates.activeDocUpdate);
         }
-        if (
-          prev.autoSave !== snapshot.settings.autoSave ||
-          prev.showGridDots !== snapshot.settings.showGridDots ||
-          prev.defaultHighlightColor !== snapshot.settings.defaultHighlightColor
-        ) {
-          await updateDoc(projectRef, {
-            autoSave: Boolean(snapshot.settings.autoSave),
-            showGridDots: Boolean(snapshot.settings.showGridDots),
-            defaultHighlightColor: snapshot.settings.defaultHighlightColor,
-            updatedAt: serverTimestamp(),
-          });
+        if (updates.preferencesUpdate) {
+          await updateDoc(projectRef, updates.preferencesUpdate);
         }
       }
 
-      // Sync user's documents, notes, and connector links using owner-filtered queries
-      const [existingDocsSnap, existingNotesSnap, existingLinksSnap] = await Promise.all([
-        getDocs(
-          query(
-            collection(db, 'projects', projectId, 'documents'),
-            where('ownerId', '==', user.uid),
-            limit(50)
-          )
-        ),
-        getDocs(
-          query(
-            collection(db, 'projects', projectId, 'notes'),
-            where('ownerId', '==', user.uid),
-            limit(100)
-          )
-        ),
-        getDocs(
-          query(
-            collection(db, 'projects', projectId, 'links'),
-            where('ownerId', '==', user.uid),
-            limit(100)
-          )
-        ),
-      ]);
+      // Sync user's documents, per-PDF canvases, notes, and connector links using owner-filtered queries
+      currentOp = OperationType.LIST;
+      currentPath = `${projectPath}/documents`;
+      const existingDocsSnap = await getDocs(
+        query(
+          collection(db, 'projects', projectId, 'documents'),
+          where('ownerId', '==', user.uid),
+          limit(50)
+        )
+      );
+
+      currentPath = `${projectPath}/notes`;
+      const existingNotesSnap = await getDocs(
+        query(
+          collection(db, 'projects', projectId, 'notes'),
+          where('ownerId', '==', user.uid),
+          limit(250)
+        )
+      );
+
+      currentPath = `${projectPath}/links`;
+      const existingLinksSnap = await getDocs(
+        query(
+          collection(db, 'projects', projectId, 'links'),
+          where('ownerId', '==', user.uid),
+          limit(250)
+        )
+      );
+
+      const existingCanvasesSnap = await getDocs(
+        query(
+          collection(db, 'projects', projectId, 'canvases'),
+          where('ownerId', '==', user.uid),
+          limit(60)
+        )
+      ).catch(() => null);
 
       const existingDocsMap = new Map(existingDocsSnap.docs.map((d) => [d.id, d.data()]));
       const existingNotesMap = new Map(existingNotesSnap.docs.map((d) => [d.id, d.data()]));
       const existingLinksMap = new Map(existingLinksSnap.docs.map((d) => [d.id, d.data()]));
+      const existingCanvasesMap = new Map(
+        (existingCanvasesSnap?.docs ?? []).map((d) => [d.id, d.data()])
+      );
+
+      // Collect ALL retained cards and links across EVERY PDF's independent canvas
+      // so switching or closing tabs never deletes another PDF's notes or links.
+      const normalizedMatter = migrateLegacySharedCanvas(
+        snapshot.matter,
+        snapshot.settings.showGridDots
+      );
+      const { cards: allRetainedCards, links: allRetainedLinks } =
+        getAllRetainedCanvasCardsAndLinks(normalizedMatter);
+      const boundedCards = allRetainedCards.slice(0, 250);
+      const boundedLinks = allRetainedLinks.slice(0, 250);
 
       // Phase A: Delete removed links first (before removing any notes they reference)
-      const activeCardIds = new Set(
-        snapshot.matter.cards.slice(0, 60).map((c) => sanitizeId(c.id, 'note-item'))
-      );
-      const activeLinkIds = new Set(
-        snapshot.matter.links.slice(0, 100).map((l) => sanitizeId(l.id, 'link-item'))
-      );
+      const activeCardIds = new Set(boundedCards.map((c) => sanitizeId(c.id, 'note-item')));
+      const activeLinkIds = new Set(boundedLinks.map((l) => sanitizeId(l.id, 'link-item')));
 
       const cleanupBatch = writeBatch(db);
       let cleanupWrites = 0;
@@ -724,22 +1150,27 @@ export class FirebaseWorkspaceRepository implements WorkspaceRepository {
         }
       }
       if (cleanupWrites > 0) {
+        currentOp = OperationType.DELETE;
+        currentPath = `${projectPath}/links`;
         await cleanupBatch.commit();
       }
 
-      // Phase B: Sync documents (creates + updates) and notes (creates + position/content updates + deletes)
-      const primaryBatch = writeBatch(db);
-      let primaryWrites = 0;
-      const secondaryUpdates: Array<() => Promise<void>> = [];
+      // Phase B: Sync documents and notes in dedicated batches for clear per-collection error paths
+      const docsBatch = writeBatch(db);
+      let docWrites = 0;
+      const notesBatch = writeBatch(db);
+      let noteWrites = 0;
+      const secondaryUpdates: Array<{ path: string; run: () => Promise<void> }> = [];
 
       const allTrackedDocs = [
-        ...snapshot.matter.documents,
-        ...(snapshot.matter.closedDocuments ?? []),
+        ...normalizedMatter.documents,
+        ...(normalizedMatter.closedDocuments ?? []),
       ].slice(0, 40);
 
       for (const documentItem of allTrackedDocs) {
         const docId = sanitizeId(documentItem.id, 'doc-item');
         const docRef = doc(db, 'projects', projectId, 'documents', docId);
+        const docPath = `${projectPath}/documents/${docId}`;
         const existingDoc = existingDocsMap.get(docId);
         const mapped = buildFirestoreDocumentMetadataPayload(
           user.uid,
@@ -750,55 +1181,77 @@ export class FirebaseWorkspaceRepository implements WorkspaceRepository {
         );
 
         if (!existingDoc) {
-          primaryBatch.set(docRef, mapped.createPayload);
-          primaryWrites++;
-        } else if (mapped.metaChanged) {
-          primaryBatch.update(docRef, mapped.updatePayload);
-          primaryWrites++;
-          if (mapped.pageChanged) {
-            secondaryUpdates.push(() =>
-              updateDoc(docRef, {
-                currentPage: mapped.safeCurrentPage,
-                updatedAt: serverTimestamp(),
-              })
-            );
-          }
-        } else if (mapped.pageChanged) {
-          primaryBatch.update(docRef, {
+          docsBatch.set(docRef, mapped.createPayload);
+          docWrites++;
+        } else if (mapped.requiresPageClampFirst) {
+          // Clamp currentPage BEFORE shrinking totalPages so firestore.rules (currentPage <= totalPages) passes
+          docsBatch.update(docRef, {
             currentPage: mapped.safeCurrentPage,
             updatedAt: serverTimestamp(),
           });
-          primaryWrites++;
+          docWrites++;
+          secondaryUpdates.push({
+            path: docPath,
+            run: () =>
+              updateDoc(docRef, {
+                ...mapped.updatePayload,
+                updatedAt: serverTimestamp(),
+              }),
+          });
+        } else if (mapped.metaChanged) {
+          docsBatch.update(docRef, mapped.updatePayload);
+          docWrites++;
+          if (mapped.pageChanged) {
+            secondaryUpdates.push({
+              path: docPath,
+              run: () =>
+                updateDoc(docRef, {
+                  currentPage: mapped.safeCurrentPage,
+                  updatedAt: serverTimestamp(),
+                }),
+            });
+          }
+        } else if (mapped.pageChanged) {
+          docsBatch.update(docRef, {
+            currentPage: mapped.safeCurrentPage,
+            updatedAt: serverTimestamp(),
+          });
+          docWrites++;
         }
       }
 
-      for (const card of snapshot.matter.cards.slice(0, 60)) {
+      for (const card of boundedCards) {
         const noteId = sanitizeId(card.id, 'note-item');
         const noteRef = doc(db, 'projects', projectId, 'notes', noteId);
+        const notePath = `${projectPath}/notes/${noteId}`;
         const existingNote = existingNotesMap.get(noteId);
         const safeBullets = (card.bullets ?? [])
           .slice(0, 25)
           .map((b) => String(b).slice(0, 500));
-        const nextPosX = clamp(card.x, -10000, 10000);
-        const nextPosY = clamp(card.y, -10000, 10000);
-        const nextWidth = clamp(card.width, 160, 800);
+        const nextPosX = clamp(Number.isFinite(card.x) ? card.x : 24, -10000, 10000);
+        const nextPosY = clamp(Number.isFinite(card.y) ? card.y : 24, -10000, 10000);
+        const nextWidth = clamp(Number.isFinite(card.width) ? card.width : 288, 160, 800);
         const nextBadgeText = (card.badgeText ?? '').slice(0, 120);
         const nextCategoryLabel = (card.categoryLabel ?? '').slice(0, 80);
         const nextTitle = (card.title ?? '').slice(0, 200);
         const nextBody = (card.body ?? '').slice(0, 4000);
         const nextFooterMeta = (card.footerMeta ?? '').slice(0, 160);
         const nextHighlightedBorder = Boolean(card.highlightedBorder);
+        const nextDocumentId = card.documentId ? sanitizeId(card.documentId, '') : '';
+
+        const safeCardType = sanitizeCardType(card.type);
+        const safeBadgeTone = sanitizeBadgeTone(card.badgeTone);
 
         if (!existingNote) {
-          primaryBatch.set(noteRef, {
+          const createNotePayload: Record<string, unknown> = {
             ownerId: user.uid,
             projectId,
-            cardType: card.type,
+            cardType: safeCardType,
             posX: nextPosX,
             posY: nextPosY,
             width: nextWidth,
             badgeText: nextBadgeText,
-            badgeTone: card.badgeTone,
+            badgeTone: safeBadgeTone,
             categoryLabel: nextCategoryLabel,
             title: nextTitle,
             body: nextBody,
@@ -814,8 +1267,12 @@ export class FirebaseWorkspaceRepository implements WorkspaceRepository {
             highlightedBorder: nextHighlightedBorder,
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
-          });
-          primaryWrites++;
+          };
+          if (nextDocumentId) {
+            createNotePayload.documentId = nextDocumentId;
+          }
+          notesBatch.set(noteRef, createNotePayload);
+          noteWrites++;
         } else {
           const geometryChanged =
             existingNote.posX !== nextPosX ||
@@ -824,7 +1281,7 @@ export class FirebaseWorkspaceRepository implements WorkspaceRepository {
 
           const contentChanged =
             (existingNote.badgeText ?? '') !== nextBadgeText ||
-            existingNote.badgeTone !== card.badgeTone ||
+            existingNote.badgeTone !== safeBadgeTone ||
             (existingNote.categoryLabel ?? '') !== nextCategoryLabel ||
             (existingNote.title ?? '') !== nextTitle ||
             (existingNote.body ?? '') !== nextBody ||
@@ -832,20 +1289,24 @@ export class FirebaseWorkspaceRepository implements WorkspaceRepository {
             (existingNote.footerMeta ?? '') !== nextFooterMeta ||
             Boolean(existingNote.highlightedBorder) !== nextHighlightedBorder;
 
+          const existingNoteDocId =
+            typeof existingNote.documentId === 'string' ? existingNote.documentId : '';
+          const shouldMigrateNoteDocId = !existingNoteDocId && Boolean(nextDocumentId);
+
           if (geometryChanged) {
-            primaryBatch.update(noteRef, {
+            notesBatch.update(noteRef, {
               posX: nextPosX,
               posY: nextPosY,
               width: nextWidth,
               updatedAt: serverTimestamp(),
             });
-            primaryWrites++;
+            noteWrites++;
           }
 
           if (contentChanged) {
             const contentPayload = {
               badgeText: nextBadgeText,
-              badgeTone: card.badgeTone,
+              badgeTone: safeBadgeTone,
               categoryLabel: nextCategoryLabel,
               title: nextTitle,
               body: nextBody,
@@ -856,36 +1317,66 @@ export class FirebaseWorkspaceRepository implements WorkspaceRepository {
             };
             if (geometryChanged) {
               // Matches firestore.rules distinct action branches cleanly
-              secondaryUpdates.push(() => updateDoc(noteRef, contentPayload));
+              secondaryUpdates.push({
+                path: notePath,
+                run: () => updateDoc(noteRef, contentPayload),
+              });
             } else {
-              primaryBatch.update(noteRef, contentPayload);
-              primaryWrites++;
+              notesBatch.update(noteRef, contentPayload);
+              noteWrites++;
+            }
+          }
+
+          if (shouldMigrateNoteDocId) {
+            const migrationPayload = {
+              documentId: nextDocumentId,
+              updatedAt: serverTimestamp(),
+            };
+            if (geometryChanged || contentChanged) {
+              secondaryUpdates.push({
+                path: notePath,
+                run: () => updateDoc(noteRef, migrationPayload),
+              });
+            } else {
+              notesBatch.update(noteRef, migrationPayload);
+              noteWrites++;
             }
           }
         }
       }
 
-      // Delete note cards that were explicitly removed by the user
+      // Delete note cards that were explicitly removed by the user (across all retained canvases)
       for (const [existingNoteId] of existingNotesMap) {
         if (!activeCardIds.has(existingNoteId)) {
-          primaryBatch.delete(doc(db, 'projects', projectId, 'notes', existingNoteId));
-          primaryWrites++;
+          notesBatch.delete(doc(db, 'projects', projectId, 'notes', existingNoteId));
+          noteWrites++;
         }
       }
 
-      if (primaryWrites > 0) {
-        await primaryBatch.commit();
+      if (docWrites > 0) {
+        currentOp = OperationType.WRITE;
+        currentPath = `${projectPath}/documents`;
+        await docsBatch.commit();
       }
 
-      for (const runUpdate of secondaryUpdates) {
-        await runUpdate();
+      if (noteWrites > 0) {
+        currentOp = OperationType.WRITE;
+        currentPath = `${projectPath}/notes`;
+        await notesBatch.commit();
+      }
+
+      for (const item of secondaryUpdates) {
+        currentOp = OperationType.UPDATE;
+        currentPath = item.path;
+        await item.run();
       }
 
       // Phase C: Sync connector links AFTER notes exist (satisfies firestore.rules referential integrity)
       const linkBatch = writeBatch(db);
       let linkWrites = 0;
+      const linkSecondaryUpdates: Array<{ path: string; run: () => Promise<void> }> = [];
 
-      for (const link of snapshot.matter.links.slice(0, 100)) {
+      for (const link of boundedLinks) {
         const linkId = sanitizeId(link.id, 'link-item');
         const fromId = sanitizeId(link.fromCardId, '');
         const toId = sanitizeId(link.toCardId, '');
@@ -893,12 +1384,14 @@ export class FirebaseWorkspaceRepository implements WorkspaceRepository {
         if (!activeCardIds.has(fromId) || !activeCardIds.has(toId)) continue;
 
         const linkRef = doc(db, 'projects', projectId, 'links', linkId);
+        const linkPath = `${projectPath}/links/${linkId}`;
         const existingLink = existingLinksMap.get(linkId);
         const nextColor = link.color === 'blue' ? 'blue' : 'neutral';
         const nextDashed = Boolean(link.dashed);
+        const nextDocumentId = link.documentId ? sanitizeId(link.documentId, '') : '';
 
         if (!existingLink) {
-          linkBatch.set(linkRef, {
+          const createLinkPayload: Record<string, unknown> = {
             ownerId: user.uid,
             projectId,
             fromCardId: fromId,
@@ -907,26 +1400,126 @@ export class FirebaseWorkspaceRepository implements WorkspaceRepository {
             dashed: nextDashed,
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
-          });
+          };
+          if (nextDocumentId) {
+            createLinkPayload.documentId = nextDocumentId;
+          }
+          linkBatch.set(linkRef, createLinkPayload);
           linkWrites++;
-        } else if (
-          existingLink.color !== nextColor ||
-          Boolean(existingLink.dashed) !== nextDashed
-        ) {
-          linkBatch.update(linkRef, {
-            color: nextColor,
-            dashed: nextDashed,
-            updatedAt: serverTimestamp(),
-          });
-          linkWrites++;
+        } else {
+          const styleChanged =
+            existingLink.color !== nextColor || Boolean(existingLink.dashed) !== nextDashed;
+          const existingLinkDocId =
+            typeof existingLink.documentId === 'string' ? existingLink.documentId : '';
+          const shouldMigrateLinkDocId = !existingLinkDocId && Boolean(nextDocumentId);
+
+          if (styleChanged) {
+            linkBatch.update(linkRef, {
+              color: nextColor,
+              dashed: nextDashed,
+              updatedAt: serverTimestamp(),
+            });
+            linkWrites++;
+          }
+          if (shouldMigrateLinkDocId) {
+            const migrationPayload = {
+              documentId: nextDocumentId,
+              updatedAt: serverTimestamp(),
+            };
+            if (styleChanged) {
+              linkSecondaryUpdates.push({
+                path: linkPath,
+                run: () => updateDoc(linkRef, migrationPayload),
+              });
+            } else {
+              linkBatch.update(linkRef, migrationPayload);
+              linkWrites++;
+            }
+          }
         }
       }
 
       if (linkWrites > 0) {
+        currentOp = OperationType.WRITE;
+        currentPath = `${projectPath}/links`;
         await linkBatch.commit();
       }
+
+      for (const item of linkSecondaryUpdates) {
+        currentOp = OperationType.UPDATE;
+        currentPath = item.path;
+        await item.run();
+      }
+
+      // Phase D: Sync per-PDF independent canvas metadata (/projects/{projectId}/canvases/{docId})
+      if (existingCanvasesSnap) {
+        const canvasEntries = Object.entries(normalizedMatter.canvasesByDocId ?? {}).slice(0, 60);
+        const activeCanvasDocIds = new Set<string>();
+        const canvasBatch = writeBatch(db);
+        let canvasWrites = 0;
+        const canvasSecondaryUpdates: Array<{ path: string; run: () => Promise<void> }> = [];
+
+        for (const [rawDocId, canvas] of canvasEntries) {
+          if (!canvas) continue;
+          const safeDocId = sanitizeId(rawDocId, '');
+          if (!safeDocId) continue;
+          activeCanvasDocIds.add(safeDocId);
+
+          const canvasRef = doc(db, 'projects', projectId, 'canvases', safeDocId);
+          const canvasPath = `${projectPath}/canvases/${safeDocId}`;
+          const existingCanvas = existingCanvasesMap.get(safeDocId);
+          const plan = buildFirestoreDocumentCanvasPayload(
+            user.uid,
+            projectId,
+            canvas,
+            existingCanvas,
+            snapshot.settings.showGridDots,
+            serverTimestamp()
+          );
+
+          if (plan.createPayload) {
+            canvasBatch.set(canvasRef, plan.createPayload);
+            canvasWrites++;
+          } else {
+            if (plan.viewportPrefsUpdate) {
+              canvasBatch.update(canvasRef, plan.viewportPrefsUpdate);
+              canvasWrites++;
+            }
+            if (plan.driveLinkUpdate) {
+              if (plan.viewportPrefsUpdate) {
+                canvasSecondaryUpdates.push({
+                  path: canvasPath,
+                  run: () => updateDoc(canvasRef, plan.driveLinkUpdate!),
+                });
+              } else {
+                canvasBatch.update(canvasRef, plan.driveLinkUpdate);
+                canvasWrites++;
+              }
+            }
+          }
+        }
+
+        for (const [existingCanvasDocId] of existingCanvasesMap) {
+          if (!activeCanvasDocIds.has(existingCanvasDocId)) {
+            canvasBatch.delete(doc(db, 'projects', projectId, 'canvases', existingCanvasDocId));
+            canvasWrites++;
+          }
+        }
+
+        if (canvasWrites > 0) {
+          currentOp = OperationType.WRITE;
+          currentPath = `${projectPath}/canvases`;
+          await canvasBatch.commit();
+        }
+
+        for (const item of canvasSecondaryUpdates) {
+          currentOp = OperationType.UPDATE;
+          currentPath = item.path;
+          await item.run();
+        }
+      }
     } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, projectPath);
+      handleFirestoreError(error, currentOp, currentPath);
     }
   }
 
@@ -935,11 +1528,14 @@ export class FirebaseWorkspaceRepository implements WorkspaceRepository {
    * 1. Verifies ownership against auth.currentUser.uid.
    * 2. Deletes the PDF binary from the active storage provider (IndexedDB on Spark plan).
    * 3. Deletes Firestore document metadata and any owned annotations for that document.
+   * 4. ONLY deletes the PDF's Research Canvas (canvases/{docId}, notes, links) when
+   *    `options.deleteCanvas === true` — never silently deletes canvas data.
    */
   async deleteDocumentPermanently(
     userId: string,
     projectId: string,
-    documentItem: LegalDocument
+    documentItem: LegalDocument,
+    options?: DeleteDocumentOptions
   ): Promise<void> {
     const user = auth?.currentUser;
     if (!user || user.uid !== userId) {
@@ -985,6 +1581,41 @@ export class FirebaseWorkspaceRepository implements WorkspaceRepository {
         }
 
         await deleteDoc(docRef);
+      }
+
+      // 3. Only delete per-PDF canvas data when explicitly confirmed by the user
+      if (options?.deleteCanvas) {
+        const docLinksQuery = query(
+          collection(db, 'projects', resolvedProjectId, 'links'),
+          where('ownerId', '==', user.uid),
+          where('documentId', '==', safeDocId),
+          limit(250)
+        );
+        const docLinksSnap = await getDocs(docLinksQuery).catch(() => null);
+        if (docLinksSnap) {
+          for (const linkDoc of docLinksSnap.docs) {
+            await deleteDoc(linkDoc.ref);
+          }
+        }
+
+        const docNotesQuery = query(
+          collection(db, 'projects', resolvedProjectId, 'notes'),
+          where('ownerId', '==', user.uid),
+          where('documentId', '==', safeDocId),
+          limit(250)
+        );
+        const docNotesSnap = await getDocs(docNotesQuery).catch(() => null);
+        if (docNotesSnap) {
+          for (const noteDoc of docNotesSnap.docs) {
+            await deleteDoc(noteDoc.ref);
+          }
+        }
+
+        const canvasRef = doc(db, 'projects', resolvedProjectId, 'canvases', safeDocId);
+        const canvasSnap = await getDoc(canvasRef).catch(() => null);
+        if (canvasSnap?.exists() && canvasSnap.data().ownerId === user.uid) {
+          await deleteDoc(canvasRef);
+        }
       }
     } catch (error) {
       handleFirestoreError(error, OperationType.DELETE, docPath);
