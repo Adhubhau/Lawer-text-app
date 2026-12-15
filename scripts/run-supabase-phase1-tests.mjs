@@ -386,6 +386,55 @@ async function main() {
         assert.ok(fs.existsSync(path.join(distDir, 'sw.js')), 'Built PWA service worker sw.js exists');
       }
     });
+
+    // 11. Settings dialog diagnostic UI & production bundle inclusion
+    await runTest('11. Settings dialog includes read-only Check Supabase Connection UI, hides all credentials/env vars, and ships in dist/ bundle', async () => {
+      const cardSrc = fs.readFileSync(
+        path.join(ROOT_DIR, 'src/components/workspace/SupabaseConnectionDiagnosticCard.tsx'),
+        'utf8'
+      );
+      const dialogsSrc = fs.readFileSync(
+        path.join(ROOT_DIR, 'src/components/workspace/WorkspaceDialogs.tsx'),
+        'utf8'
+      );
+
+      assert.ok(cardSrc.includes('Check Supabase Connection'), 'Button label must match requirement');
+      assert.ok(cardSrc.includes('verifySupabaseConnection'), 'Must call verifySupabaseConnection()');
+      for (const allowedStatus of [
+        'configuration_missing',
+        'client_initialized',
+        'server_connection_verified',
+        'connection_failed',
+      ]) {
+        assert.ok(cardSrc.includes(allowedStatus), `Must support status ${allowedStatus}`);
+      }
+      assert.ok(!cardSrc.includes('VITE_SUPABASE'), 'UI component must never expose env var names');
+      assert.ok(!cardSrc.includes('projectHost'), 'UI component must never display Supabase URL/host');
+      assert.ok(!cardSrc.includes('console.'), 'UI component must never log credentials or responses');
+      assert.ok(!cardSrc.includes('SUPABASE_INTEGRATION_ENABLED'), 'UI component must not enable integration');
+      assert.ok(
+        dialogsSrc.includes('SupabaseConnectionDiagnosticCard'),
+        'WorkspaceDialogs Settings must render SupabaseConnectionDiagnosticCard'
+      );
+
+      const distAssetsDir = path.join(ROOT_DIR, 'dist/assets');
+      if (fs.existsSync(distAssetsDir)) {
+        const jsBundles = walkFiles(distAssetsDir).filter((f) => f.endsWith('.js'));
+        const combinedBundle = jsBundles.map((f) => fs.readFileSync(f, 'utf8')).join('\n');
+        assert.ok(
+          combinedBundle.includes('Check Supabase Connection'),
+          'Production dist/ bundle must include Check Supabase Connection UI'
+        );
+        assert.ok(
+          combinedBundle.includes('/auth/v1/settings'),
+          'Production dist/ bundle must include verifySupabaseConnection read-only Auth probe'
+        );
+        assert.ok(
+          combinedBundle.includes('server_connection_verified'),
+          'Production dist/ bundle must include server_connection_verified diagnostic status'
+        );
+      }
+    });
   } finally {
     await vite.close();
   }

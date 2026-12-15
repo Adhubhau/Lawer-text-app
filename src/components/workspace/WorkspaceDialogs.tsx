@@ -30,6 +30,7 @@ import {
 } from '../../types/workspace';
 import { Button } from '../ui/Button';
 import { PWAInstallButton } from '../pwa/PWAInstallButton';
+import { SupabaseConnectionDiagnosticCard } from './SupabaseConnectionDiagnosticCard';
 
 const LazyDriveFileManagerView = lazy(() =>
   import('./DriveFileManagerView').then((m) => ({ default: m.DriveFileManagerView }))
@@ -1952,6 +1953,8 @@ export const WorkspaceDialogs: React.FC<WorkspaceDialogsProps> = ({
                 </div>
                 <PWAInstallButton variant="settings" />
               </div>
+
+              <SupabaseConnectionDiagnosticCard />
 
               <div className="hidden border-t border-outline-variant pt-4 flex-wrap items-center justify-between gap-3">
                 <div>
